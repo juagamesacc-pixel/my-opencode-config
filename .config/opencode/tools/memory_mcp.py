@@ -1,16 +1,125 @@
 #!/usr/bin/env python3
-"""Standalone stdlib-only MCP server (stdio) for team memory."""
+"""Standalone stdlib-only MCP server (stdio) for per-project team memory and SQLite ledger."""
 import argparse
-import sys
-import os
 import json
+import os
 import re
-import fcntl
-from datetime import datetime, timezone
+import sqlite3
+import sys
 from contextlib import contextmanager
+from datetime import datetime, timezone
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None
 
-DEFAULT_ROOT = "/content/workspace/.memory"
+VALID_KINDS = ("log", "decision", "handoff", "error", "milestone")
+VALID_STATUSES = ("ok", "warn", "fail", "info")
+
+SCHEMA_SQL = """
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS goals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_ask TEXT NOT NULL,
+    expansion TEXT NOT NULL,
+    boundaries_json TEXT NOT NULL,
+    approved TEXT NOT NULL DEFAULT 'pending' CHECK(approved IN ('pending', 'yes', 'no')),
+    status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'archived')),
+    session_id TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    archived_at TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS state_snapshots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    goal_id INTEGER REFERENCES goals(id),
+    current_step TEXT NOT NULL,
+    done_json TEXT NOT NULL DEFAULT '[]',
+    next_step TEXT NOT NULL DEFAULT '',
+    evidence_json TEXT NOT NULL DEFAULT '[]',
+    unverified_json TEXT NOT NULL DEFAULT '[]',
+    session_id TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ledger_entries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL CHECK(kind IN ('log', 'decision', 'handoff', 'error', 'milestone')),
+    agent TEXT NOT NULL DEFAULT '',
+    summary TEXT NOT NULL,
+    why TEXT NOT NULL DEFAULT '',
+    evidence TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'ok' CHECK(status IN ('ok', 'warn', 'fail', 'info')),
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    goal_id INTEGER REFERENCES goals(id),
+    session_id TEXT NOT NULL DEFAULT '',
+    parent_entry_id INTEGER REFERENCES ledger_entries(id),
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_ledger_kind_created ON ledger_entries(kind, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_ledger_agent_created ON ledger_entries(agent, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_ledger_status ON ledger_entries(status);
+CREATE INDEX IF NOT EXISTS idx_ledger_session ON ledger_entries(session_id);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS ledger_fts USING fts5(
+    summary,
+    why,
+    evidence,
+    agent,
+    kind,
+    content='ledger_entries',
+    content_rowid='id'
+);
+
+CREATE TRIGGER IF NOT EXISTS ledger_entries_ai AFTER INSERT ON ledger_entries BEGIN
+    INSERT INTO ledger_fts(rowid, summary, why, evidence, agent, kind)
+    VALUES (new.id, new.summary, new.why, new.evidence, new.agent, new.kind);
+END;
+
+CREATE TRIGGER IF NOT EXISTS ledger_entries_ad AFTER DELETE ON ledger_entries BEGIN
+    INSERT INTO ledger_fts(ledger_fts, rowid, summary, why, evidence, agent, kind)
+    VALUES ('delete', old.id, old.summary, old.why, old.evidence, old.agent, old.kind);
+END;
+
+CREATE TRIGGER IF NOT EXISTS ledger_entries_au AFTER UPDATE ON ledger_entries BEGIN
+    INSERT INTO ledger_fts(ledger_fts, rowid, summary, why, evidence, agent, kind)
+    VALUES ('delete', old.id, old.summary, old.why, old.evidence, old.agent, old.kind);
+    INSERT INTO ledger_fts(rowid, summary, why, evidence, agent, kind)
+    VALUES (new.id, new.summary, new.why, new.evidence, new.agent, new.kind);
+END;
+
+CREATE TABLE IF NOT EXISTS evolution_entries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task TEXT NOT NULL,
+    decision TEXT NOT NULL CHECK(decision IN ('allowed', 'denied', 'mixed', 'none')),
+    reason TEXT NOT NULL,
+    tools_requested_json TEXT NOT NULL DEFAULT '[]',
+    outcome TEXT NOT NULL DEFAULT '',
+    session_id TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS pending_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    category TEXT NOT NULL CHECK(category IN ('tool-install', 'system', 'other')),
+    question TEXT NOT NULL,
+    why TEXT NOT NULL DEFAULT '',
+    context TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open', 'cleared')),
+    confirmed_summary TEXT NOT NULL DEFAULT '',
+    session_id TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    cleared_at TEXT NOT NULL DEFAULT ''
+);
+"""
 
 
 def iso_now():
@@ -26,28 +135,14 @@ def ensure_dirs(root):
     os.makedirs(os.path.join(root, "archive"), exist_ok=True)
 
 
-@contextmanager
-def file_lock(root):
-    ensure_dirs(root)
-    lock_path = os.path.join(root, ".lock")
-    f = open(lock_path, "a+", encoding="utf-8")
-    try:
-        fcntl.flock(f, fcntl.LOCK_EX)
-        yield
-    finally:
-        try:
-            fcntl.flock(f, fcntl.LOCK_UN)
-        except Exception:
-            pass
-        f.close()
-
-
-def log_err(msg):
-    try:
-        sys.stderr.write(str(msg) + "\n")
-        sys.stderr.flush()
-    except Exception:
-        pass
+def atomic_write_text(path, content):
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp_path = path + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        f.write(content)
+    os.replace(tmp_path, path)
 
 
 def read_text(path):
@@ -55,17 +150,514 @@ def read_text(path):
         return f.read()
 
 
+def resolve_memory_root(args, cli_root=None):
+    """Resolve the .memory directory for the target project.
+
+    Priority:
+      1. Explicit `project_dir` (or legacy `memory_root`) in tool arguments.
+      2. Explicit `--root` CLI flag if passed at server startup.
+      3. `<cwd>/.memory` of the current process.
+    """
+    if isinstance(args, dict):
+        mem_root = args.get("memory_root")
+        if isinstance(mem_root, str) and mem_root.strip():
+            return os.path.realpath(os.path.expanduser(mem_root.strip()))
+
+        proj = args.get("project_dir")
+        if proj is not None and not isinstance(proj, str):
+            raise ValueError("project_dir must be a string")
+        if isinstance(proj, str) and proj.strip():
+            norm = os.path.realpath(os.path.expanduser(proj.strip()))
+            if os.path.basename(norm) == ".memory":
+                return norm
+            return os.path.join(norm, ".memory")
+
+    if cli_root:
+        return os.path.realpath(os.path.expanduser(cli_root))
+
+    return os.path.join(os.path.realpath(os.getcwd()), ".memory")
+
+
+@contextmanager
+def file_lock(root):
+    ensure_dirs(root)
+    lock_path = os.path.join(root, ".lock")
+    f = open(lock_path, "a+", encoding="utf-8")
+    try:
+        if fcntl is not None:
+            fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+    finally:
+        if fcntl is not None:
+            try:
+                fcntl.flock(f, fcntl.LOCK_UN)
+            except Exception:
+                pass
+        f.close()
+
+
+@contextmanager
+def open_db(root):
+    """Open per-project SQLite ledger DB with WAL mode, schema init, and legacy migration."""
+    ensure_dirs(root)
+    db_path = os.path.join(root, "ledger.db")
+    conn = sqlite3.connect(db_path, timeout=10.0, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.executescript(SCHEMA_SQL)
+        _ensure_initialized(conn, root)
+        yield conn
+    finally:
+        conn.close()
+
+
+def _ensure_initialized(conn, root):
+    row = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
+    if row is not None:
+        return
+    conn.execute("BEGIN")
+    try:
+        conn.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', '2')"
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES ('project_root', ?)",
+            (os.path.dirname(root),),
+        )
+        _migrate_legacy_markdown(conn, root)
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def _parse_legacy_goal(raw):
+    created = iso_now()
+    approved = "pending"
+    user_ask = ""
+    expansion = ""
+    boundaries = []
+    section = None
+    buf = []
+
+    def flush():
+        nonlocal user_ask, expansion
+        txt = "\n".join(buf).strip()
+        if section == "user_ask":
+            user_ask = txt
+        elif section == "expansion":
+            expansion = txt
+
+    for line in raw.splitlines():
+        if line.startswith("created:"):
+            created = line.split(":", 1)[1].strip() or created
+        elif line.startswith("approved:"):
+            cand = line.split(":", 1)[1].strip()
+            if cand in ("pending", "yes", "no"):
+                approved = cand
+        elif line.startswith("## User ask"):
+            flush()
+            buf = []
+            section = "user_ask"
+        elif line.startswith("## Orchestrator expansion"):
+            flush()
+            buf = []
+            section = "expansion"
+        elif line.startswith("## Boundaries"):
+            flush()
+            buf = []
+            section = "boundaries"
+        elif section == "boundaries":
+            stripped = line.strip()
+            if stripped.startswith("- "):
+                boundaries.append(stripped[2:])
+            elif stripped:
+                boundaries.append(stripped)
+        elif section in ("user_ask", "expansion"):
+            buf.append(line)
+    flush()
+    return {
+        "created_at": created,
+        "approved": approved,
+        "user_ask": user_ask or raw.strip(),
+        "expansion": expansion,
+        "boundaries": boundaries,
+    }
+
+
+def _parse_legacy_state(raw):
+    updated = iso_now()
+    done = []
+    current_step = ""
+    next_step = ""
+    evidence = []
+    unverified = []
+    section = None
+    cur_buf = []
+    next_buf = []
+
+    for line in raw.splitlines():
+        if line.startswith("updated:"):
+            updated = line.split(":", 1)[1].strip() or updated
+        elif line.startswith("## Done"):
+            section = "done"
+        elif line.startswith("## Current step"):
+            section = "current"
+        elif line.startswith("## Next step"):
+            section = "next"
+        elif line.startswith("## Evidence"):
+            section = "evidence"
+        elif line.startswith("## Unverified"):
+            section = "unverified"
+        elif section == "done" and line.startswith("- ") and line != "- (none)":
+            done.append(line[2:])
+        elif section == "current":
+            cur_buf.append(line)
+        elif section == "next" and line != "- (none)":
+            next_buf.append(line)
+        elif section == "evidence" and line.startswith("- ") and line != "- (none)":
+            evidence.append(line[2:])
+        elif section == "unverified" and line.startswith("- ") and line != "- (none)":
+            unverified.append(line[2:])
+
+    current_step = "\n".join(cur_buf).strip() or "(migrated state)"
+    next_step = "\n".join(next_buf).strip()
+    return {
+        "updated_at": updated,
+        "done": done,
+        "current_step": current_step,
+        "next_step": next_step,
+        "evidence": evidence,
+        "unverified": unverified,
+    }
+
+
+def _parse_legacy_ledger(raw, kind):
+    entries = []
+    cur = None
+    pat = re.compile(r"^##\s+(\S+)\s*\[\s*([^\]]*)\s*\]\s*(.*)$")
+    for line in raw.splitlines():
+        m = pat.match(line)
+        if m:
+            if cur is not None:
+                entries.append(cur)
+            cur = {
+                "created_at": m.group(1),
+                "agent": m.group(2).strip(),
+                "summary": m.group(3).strip(),
+                "evidence": "",
+                "kind": kind,
+            }
+        elif cur is not None:
+            if line.startswith("evidence:"):
+                cur["evidence"] = line.split(":", 1)[1].strip()
+            elif line.strip():
+                if cur["evidence"]:
+                    cur["evidence"] += "\n" + line.strip()
+                else:
+                    cur["summary"] = (cur["summary"] + " " + line.strip()).strip()
+    if cur is not None:
+        entries.append(cur)
+    return entries
+
+
+def _parse_legacy_evolution(raw):
+    entries = []
+    for line in raw.splitlines():
+        if not line.startswith("## "):
+            continue
+        parts = [p.strip() for p in line[3:].split(" | ")]
+        if len(parts) < 5:
+            continue
+        ts = parts[0]
+        kv = {}
+        for p in parts[1:]:
+            if ":" in p:
+                k, v = p.split(":", 1)
+                kv[k.strip()] = v.strip()
+        decision = kv.get("decision", "none")
+        if decision not in ("allowed", "denied", "mixed", "none"):
+            decision = "none"
+        tools_raw = kv.get("tools", "none")
+        tools = [] if tools_raw in ("", "none") else [t.strip() for t in tools_raw.split(",") if t.strip()]
+        outcome = kv.get("outcome", "")
+        if outcome == "-":
+            outcome = ""
+        entries.append({
+            "created_at": ts,
+            "task": kv.get("task", ""),
+            "tools": tools,
+            "decision": decision,
+            "reason": kv.get("reason", ""),
+            "outcome": outcome,
+        })
+    return entries
+
+
+def _parse_legacy_pending(raw):
+    items = []
+    cur = None
+    pat = re.compile(r"^###\s+(\S+)\s+\[([^\]]+)\]\s+(.*)$")
+    for line in raw.splitlines():
+        m = pat.match(line)
+        if m:
+            if cur is not None:
+                items.append(cur)
+            cat = m.group(2).strip()
+            if cat not in ("tool-install", "system", "other"):
+                cat = "other"
+            cur = {
+                "created_at": m.group(1),
+                "category": cat,
+                "question": m.group(3).strip(),
+                "why": "",
+                "context": "",
+            }
+        elif cur is not None:
+            if line.startswith("why:"):
+                cur["why"] = line.split(":", 1)[1].strip()
+            elif line.startswith("context:"):
+                cur["context"] = line.split(":", 1)[1].strip()
+    if cur is not None:
+        items.append(cur)
+    return items
+
+
+def _migrate_legacy_markdown(conn, root):
+    goal_id = None
+    gpath = os.path.join(root, "GOAL.md")
+    if os.path.exists(gpath):
+        g = _parse_legacy_goal(read_text(gpath))
+        cur = conn.execute(
+            """
+            INSERT INTO goals (user_ask, expansion, boundaries_json, approved, status, session_id, created_at)
+            VALUES (?, ?, ?, ?, 'active', '', ?)
+            """,
+            (g["user_ask"], g["expansion"], json.dumps(g["boundaries"]), g["approved"], g["created_at"]),
+        )
+        goal_id = cur.lastrowid
+
+    spath = os.path.join(root, "STATE.md")
+    if os.path.exists(spath):
+        s = _parse_legacy_state(read_text(spath))
+        conn.execute(
+            """
+            INSERT INTO state_snapshots (goal_id, current_step, done_json, next_step, evidence_json, unverified_json, session_id, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, '', ?)
+            """,
+            (
+                goal_id,
+                s["current_step"],
+                json.dumps(s["done"]),
+                s["next_step"],
+                json.dumps(s["evidence"]),
+                json.dumps(s["unverified"]),
+                s["updated_at"],
+            ),
+        )
+
+    for fname, kind in (("LOG.md", "log"), ("DECISIONS.md", "decision")):
+        fpath = os.path.join(root, fname)
+        if os.path.exists(fpath):
+            for entry in _parse_legacy_ledger(read_text(fpath), kind):
+                conn.execute(
+                    """
+                    INSERT INTO ledger_entries (kind, agent, summary, why, evidence, status, tags_json, goal_id, session_id, created_at)
+                    VALUES (?, ?, ?, '', ?, 'ok', '[]', ?, '', ?)
+                    """,
+                    (kind, entry["agent"], entry["summary"], entry["evidence"], goal_id, entry["created_at"]),
+                )
+
+    epath = os.path.join(root, "EVOLUTION.md")
+    if os.path.exists(epath):
+        for ev in _parse_legacy_evolution(read_text(epath)):
+            conn.execute(
+                """
+                INSERT INTO evolution_entries (task, decision, reason, tools_requested_json, outcome, session_id, created_at)
+                VALUES (?, ?, ?, ?, ?, '', ?)
+                """,
+                (ev["task"], ev["decision"], ev["reason"], json.dumps(ev["tools"]), ev["outcome"], ev["created_at"]),
+            )
+
+    ppath = os.path.join(root, "PENDING.md")
+    if os.path.exists(ppath):
+        for p in _parse_legacy_pending(read_text(ppath)):
+            conn.execute(
+                """
+                INSERT INTO pending_items (category, question, why, context, status, session_id, created_at)
+                VALUES (?, ?, ?, ?, 'open', '', ?)
+                """,
+                (p["category"], p["question"], p["why"], p["context"], p["created_at"]),
+            )
+
+
+# ---------------- Markdown formatting & mirrors ----------------
+
+def _format_goal_row(row):
+    if row is None:
+        return "NO_GOAL_SET"
+    boundaries = json.loads(row["boundaries_json"])
+    lines = [
+        "# GOAL (verbatim \u2014 never paraphrase)",
+        "created: " + row["created_at"],
+        "approved: " + row["approved"],
+        "",
+        "## User ask (verbatim)",
+        row["user_ask"],
+        "",
+        "## Orchestrator expansion (verbatim)",
+        row["expansion"],
+        "",
+        "## Boundaries",
+    ]
+    for b in boundaries:
+        lines.append("- " + b)
+    return "\n".join(lines) + "\n"
+
+
+def _format_state_row(row):
+    if row is None:
+        return "(missing)"
+
+    def fmt_list(vals):
+        if not vals:
+            return "- (none)"
+        return "\n".join("- " + v for v in vals)
+
+    done = json.loads(row["done_json"])
+    evidence = json.loads(row["evidence_json"])
+    unverified = json.loads(row["unverified_json"])
+    next_txt = row["next_step"] if row["next_step"] else "- (none)"
+    parts = [
+        "# STATE",
+        "updated: " + row["updated_at"],
+        "## Done",
+        fmt_list(done),
+        "## Current step",
+        row["current_step"],
+        "## Next step",
+        next_txt,
+        "## Evidence",
+        fmt_list(evidence),
+        "## Unverified",
+        fmt_list(unverified),
+    ]
+    return "\n".join(parts) + "\n"
+
+
+def _format_ledger_entry(row):
+    agent = row["agent"] if row["agent"] else "unknown"
+    head = "## {ts} [#{id}] [{agent}] [{kind}/{status}] {summary}".format(
+        ts=row["created_at"],
+        id=row["id"],
+        agent=agent,
+        kind=row["kind"],
+        status=row["status"],
+        summary=row["summary"],
+    )
+    lines = [head]
+    if row["why"]:
+        lines.append("why: " + row["why"])
+    if row["evidence"]:
+        lines.append("evidence: " + row["evidence"])
+    tags = json.loads(row["tags_json"]) if row["tags_json"] else []
+    if tags:
+        lines.append("tags: " + ", ".join(tags))
+    if row["session_id"]:
+        lines.append("session: " + row["session_id"])
+    return "\n".join(lines)
+
+
+def _sync_goal_md(conn, root):
+    row = conn.execute(
+        "SELECT * FROM goals WHERE status = 'active' ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    if row is not None:
+        atomic_write_text(os.path.join(root, "GOAL.md"), _format_goal_row(row))
+
+
+def _sync_state_md(conn, root):
+    row = conn.execute("SELECT * FROM state_snapshots ORDER BY id DESC LIMIT 1").fetchone()
+    if row is not None:
+        atomic_write_text(os.path.join(root, "STATE.md"), _format_state_row(row))
+
+
+def _sync_ledger_md(conn, root, kind):
+    if kind == "decision":
+        rows = conn.execute(
+            "SELECT * FROM ledger_entries WHERE kind = 'decision' ORDER BY id ASC"
+        ).fetchall()
+        fname = "DECISIONS.md"
+    else:
+        rows = conn.execute(
+            "SELECT * FROM ledger_entries WHERE kind != 'decision' ORDER BY id ASC"
+        ).fetchall()
+        fname = "LOG.md"
+    body = "\n\n".join(_format_ledger_entry(r) for r in rows)
+    if body:
+        body += "\n\n"
+    atomic_write_text(os.path.join(root, fname), body)
+
+
+def _sync_evolution_md(conn, root):
+    rows = conn.execute("SELECT * FROM evolution_entries ORDER BY id ASC").fetchall()
+    lines = []
+    for r in rows:
+        tools = json.loads(r["tools_requested_json"])
+        tools_str = ",".join(tools) if tools else "none"
+        outcome_str = r["outcome"] if r["outcome"] else "-"
+        lines.append(
+            "## {ts} | task: {task} | tools: {tools} | decision: {dec} | reason: {reason} | outcome: {out}".format(
+                ts=r["created_at"],
+                task=r["task"],
+                tools=tools_str,
+                dec=r["decision"],
+                reason=r["reason"],
+                out=outcome_str,
+            )
+        )
+    atomic_write_text(os.path.join(root, "EVOLUTION.md"), ("\n".join(lines) + "\n") if lines else "")
+
+
+def _sync_pending_md(conn, root):
+    rows = conn.execute(
+        "SELECT * FROM pending_items WHERE status = 'open' ORDER BY id ASC"
+    ).fetchall()
+    if not rows:
+        atomic_write_text(os.path.join(root, "PENDING.md"), "# PENDING (empty)\n")
+        return
+    blocks = ["# PENDING (open)"]
+    for r in rows:
+        blocks.append(
+            "### {ts} [{cat}] {q}\nwhy: {why}\ncontext: {ctx}".format(
+                ts=r["created_at"],
+                cat=r["category"],
+                q=r["question"],
+                why=r["why"],
+                ctx=r["context"],
+            )
+        )
+    atomic_write_text(os.path.join(root, "PENDING.md"), "\n\n".join(blocks) + "\n\n")
+
+
+def _active_goal_id(conn):
+    row = conn.execute(
+        "SELECT id FROM goals WHERE status = 'active' ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    return row["id"] if row is not None else None
+
+
 # ---------------- tools ----------------
 
-def do_goal_set(root, args):
+def do_goal_set(root, args, session_id=""):
     if not isinstance(args, dict):
         raise ValueError("arguments must be an object")
-    if "user_ask" not in args:
-        raise ValueError("missing required argument: user_ask")
-    if "expansion" not in args:
-        raise ValueError("missing required argument: expansion")
-    if "boundaries" not in args:
-        raise ValueError("missing required argument: boundaries")
+    for k in ("user_ask", "expansion", "boundaries"):
+        if k not in args:
+            raise ValueError("missing required argument: " + k)
     user_ask = args["user_ask"]
     expansion = args["expansion"]
     boundaries = args["boundaries"]
@@ -74,49 +666,64 @@ def do_goal_set(root, args):
         raise ValueError("user_ask must be a string")
     if not isinstance(expansion, str):
         raise ValueError("expansion must be a string")
-    if not isinstance(boundaries, list):
+    if not isinstance(boundaries, list) or any(not isinstance(b, str) for b in boundaries):
         raise ValueError("boundaries must be an array of string")
-    for b in boundaries:
-        if not isinstance(b, str):
-            raise ValueError("boundaries must be an array of string")
     if approved not in ("pending", "yes", "no"):
         raise ValueError("approved must be one of pending, yes, no")
+
     ts = iso_now()
     with file_lock(root):
-        ensure_dirs(root)
         goal_path = os.path.join(root, "GOAL.md")
         if os.path.exists(goal_path):
             arch = os.path.join(root, "archive", "GOAL-" + compact_now() + ".md")
-            os.rename(goal_path, arch)
-        lines = []
-        lines.append("# GOAL (verbatim \u2014 never paraphrase)")
-        lines.append("created: " + ts)
-        lines.append("approved: " + approved)
-        lines.append("")
-        lines.append("## User ask (verbatim)")
-        lines.append(user_ask)
-        lines.append("")
-        lines.append("## Orchestrator expansion (verbatim)")
-        lines.append(expansion)
-        lines.append("")
-        lines.append("## Boundaries")
-        for b in boundaries:
-            lines.append("- " + b)
-        content = "\n".join(lines) + "\n"
-        with open(goal_path, "w", encoding="utf-8") as f:
-            f.write(content)
-    return "GOAL_SET"
+            os.replace(goal_path, arch)
+        with open_db(root) as conn:
+            conn.execute("BEGIN")
+            try:
+                conn.execute(
+                    "UPDATE goals SET status = 'archived', archived_at = ? WHERE status = 'active'",
+                    (ts,),
+                )
+                cur = conn.execute(
+                    """
+                    INSERT INTO goals (user_ask, expansion, boundaries_json, approved, status, session_id, created_at)
+                    VALUES (?, ?, ?, ?, 'active', ?, ?)
+                    """,
+                    (user_ask, expansion, json.dumps(boundaries), approved, session_id, ts),
+                )
+                goal_id = cur.lastrowid
+                conn.execute(
+                    """
+                    INSERT INTO ledger_entries (kind, agent, summary, why, evidence, status, tags_json, goal_id, session_id, created_at)
+                    VALUES ('milestone', 'orchestrator', ?, '', ?, 'info', '["goal"]', ?, ?, ?)
+                    """,
+                    (
+                        "Goal set: " + user_ask.splitlines()[0][:200],
+                        "approved=" + approved,
+                        goal_id,
+                        session_id,
+                        ts,
+                    ),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            _sync_goal_md(conn, root)
+            _sync_ledger_md(conn, root, "log")
+    return "GOAL_SET root=" + root
 
 
-def do_goal_get(root, args):
+def do_goal_get(root, args, session_id=""):
     with file_lock(root):
-        goal_path = os.path.join(root, "GOAL.md")
-        if not os.path.exists(goal_path):
-            return "NO_GOAL_SET"
-        return read_text(goal_path)
+        with open_db(root) as conn:
+            row = conn.execute(
+                "SELECT * FROM goals WHERE status = 'active' ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            return _format_goal_row(row)
 
 
-def do_state_update(root, args):
+def do_state_update(root, args, session_id=""):
     if not isinstance(args, dict):
         raise ValueError("arguments must be an object")
     if "current_step" not in args:
@@ -128,93 +735,162 @@ def do_state_update(root, args):
     unverified = args.get("unverified", [])
     if not isinstance(current_step, str):
         raise ValueError("current_step must be a string")
-    if not isinstance(done, list):
-        raise ValueError("done must be an array of string")
-    if not isinstance(evidence, list):
-        raise ValueError("evidence must be an array of string")
-    if not isinstance(unverified, list):
-        raise ValueError("unverified must be an array of string")
     if not isinstance(next_step, str):
         raise ValueError("next_step must be a string")
-    for v in done:
-        if not isinstance(v, str):
-            raise ValueError("done must be an array of string")
-    for v in evidence:
-        if not isinstance(v, str):
-            raise ValueError("evidence must be an array of string")
-    for v in unverified:
-        if not isinstance(v, str):
-            raise ValueError("unverified must be an array of string")
+    for name, arr in (("done", done), ("evidence", evidence), ("unverified", unverified)):
+        if not isinstance(arr, list) or any(not isinstance(v, str) for v in arr):
+            raise ValueError(name + " must be an array of string")
+
     ts = iso_now()
-
-    def fmt_list(vals):
-        if not vals:
-            return "- (none)"
-        return "\n".join("- " + v for v in vals)
-
-    next_txt = next_step if next_step else "- (none)"
-    parts = []
-    parts.append("# STATE")
-    parts.append("updated: " + ts)
-    parts.append("## Done")
-    parts.append(fmt_list(done))
-    parts.append("## Current step")
-    parts.append(current_step)
-    parts.append("## Next step")
-    parts.append(next_txt)
-    parts.append("## Evidence")
-    parts.append(fmt_list(evidence))
-    parts.append("## Unverified")
-    parts.append(fmt_list(unverified))
-    content = "\n".join(parts) + "\n"
     with file_lock(root):
-        ensure_dirs(root)
-        final_path = os.path.join(root, "STATE.md")
-        tmp_path = os.path.join(root, "STATE.md.tmp")
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            f.write(content)
-        os.replace(tmp_path, final_path)
-    return "STATE_UPDATED"
+        with open_db(root) as conn:
+            goal_id = _active_goal_id(conn)
+            conn.execute("BEGIN")
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO state_snapshots (goal_id, current_step, done_json, next_step, evidence_json, unverified_json, session_id, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        goal_id,
+                        current_step,
+                        json.dumps(done),
+                        next_step,
+                        json.dumps(evidence),
+                        json.dumps(unverified),
+                        session_id,
+                        ts,
+                    ),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            _sync_state_md(conn, root)
+    return "STATE_UPDATED root=" + root
 
 
-def do_context_read(root, args):
+def _read_ledger_slice(conn, kind_filter, limit):
+    if kind_filter == "decision":
+        total = conn.execute(
+            "SELECT COUNT(*) FROM ledger_entries WHERE kind = 'decision'"
+        ).fetchone()[0]
+        rows = conn.execute(
+            "SELECT * FROM (SELECT * FROM ledger_entries WHERE kind = 'decision' ORDER BY id DESC LIMIT ?) ORDER BY id ASC",
+            (limit,),
+        ).fetchall()
+    else:
+        total = conn.execute(
+            "SELECT COUNT(*) FROM ledger_entries WHERE kind != 'decision'"
+        ).fetchone()[0]
+        rows = conn.execute(
+            "SELECT * FROM (SELECT * FROM ledger_entries WHERE kind != 'decision' ORDER BY id DESC LIMIT ?) ORDER BY id ASC",
+            (limit,),
+        ).fetchall()
+    if not rows:
+        return "(missing)"
+    body = "\n\n".join(_format_ledger_entry(r) for r in rows)
+    if total > len(rows):
+        header = "(showing latest {shown} of {total} entries; use ledger_query for older history)\n\n".format(
+            shown=len(rows), total=total
+        )
+        return header + body
+    return body
+
+
+def do_context_read(root, args, session_id=""):
     if args is None:
         args = {}
     if not isinstance(args, dict):
         raise ValueError("arguments must be an object")
     files = args.get("files", ["all"])
+    limit = args.get("limit", 25)
     if not isinstance(files, list):
         raise ValueError("files must be an array of string")
-    mapping = {
-        "goal": "GOAL.md",
-        "state": "STATE.md",
-        "decisions": "DECISIONS.md",
-        "log": "LOG.md",
-        "user": "USER.md",
-        "evolution": "EVOLUTION.md",
-        "pending": "PENDING.md",
-    }
+    if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
+        raise ValueError("limit must be a positive integer")
+    limit = min(limit, 200)
+
     order_all = ["goal", "state", "decisions", "log", "user", "evolution", "pending"]
-    valid = order_all + ["all"]
+    valid = order_all + ["summary", "all"]
     for name in files:
         if not isinstance(name, str) or name not in valid:
             raise ValueError("unknown file name: %r. valid names: %s" % (name, ", ".join(valid)))
     if "all" in files:
         files = order_all
+
     with file_lock(root):
-        chunks = []
-        for name in files:
-            fname = mapping[name]
-            fpath = os.path.join(root, fname)
-            if os.path.exists(fpath):
-                body = read_text(fpath)
-            else:
-                body = "(missing)"
-            chunks.append("===== " + name + " =====\n" + body)
-        return "\n\n".join(chunks) + "\n" if chunks else ""
+        with open_db(root) as conn:
+            chunks = ["[memory_root: " + root + "]"]
+            for name in files:
+                if name == "goal":
+                    row = conn.execute(
+                        "SELECT * FROM goals WHERE status = 'active' ORDER BY id DESC LIMIT 1"
+                    ).fetchone()
+                    body = _format_goal_row(row) if row is not None else "(missing)"
+                elif name == "state":
+                    row = conn.execute(
+                        "SELECT * FROM state_snapshots ORDER BY id DESC LIMIT 1"
+                    ).fetchone()
+                    body = _format_state_row(row)
+                elif name == "decisions":
+                    body = _read_ledger_slice(conn, "decision", limit)
+                elif name == "log":
+                    body = _read_ledger_slice(conn, "log", limit)
+                elif name == "user":
+                    upath = os.path.join(root, "USER.md")
+                    body = read_text(upath) if os.path.exists(upath) else "(missing)"
+                elif name == "evolution":
+                    rows = conn.execute(
+                        "SELECT * FROM (SELECT * FROM evolution_entries ORDER BY id DESC LIMIT ?) ORDER BY id ASC",
+                        (limit,),
+                    ).fetchall()
+                    if not rows:
+                        body = "(missing)"
+                    else:
+                        lines = []
+                        for r in rows:
+                            tools = json.loads(r["tools_requested_json"])
+                            tools_str = ",".join(tools) if tools else "none"
+                            outcome_str = r["outcome"] if r["outcome"] else "-"
+                            lines.append(
+                                "## {ts} | task: {task} | tools: {tools} | decision: {dec} | reason: {reason} | outcome: {out}".format(
+                                    ts=r["created_at"],
+                                    task=r["task"],
+                                    tools=tools_str,
+                                    dec=r["decision"],
+                                    reason=r["reason"],
+                                    out=outcome_str,
+                                )
+                            )
+                        body = "\n".join(lines)
+                elif name == "pending":
+                    rows = conn.execute(
+                        "SELECT * FROM pending_items WHERE status = 'open' ORDER BY id ASC"
+                    ).fetchall()
+                    if not rows:
+                        body = "# PENDING (empty)"
+                    else:
+                        body = "\n\n".join(
+                            "### {ts} [{cat}] {q}\nwhy: {why}\ncontext: {ctx}".format(
+                                ts=r["created_at"],
+                                cat=r["category"],
+                                q=r["question"],
+                                why=r["why"],
+                                ctx=r["context"],
+                            )
+                            for r in rows
+                        )
+                elif name == "summary":
+                    body = _build_summary(conn, root, recent_limit=min(limit, 10))
+                else:
+                    body = "(missing)"
+                chunks.append("===== " + name + " =====\n" + body.rstrip())
+            return "\n\n".join(chunks) + "\n"
 
 
-def do_ledger_append(root, args):
+def do_ledger_append(root, args, session_id=""):
     if not isinstance(args, dict):
         raise ValueError("arguments must be an object")
     if "kind" not in args:
@@ -225,32 +901,224 @@ def do_ledger_append(root, args):
     text = args["text"]
     evidence = args.get("evidence", "")
     agent = args.get("agent", "")
-    if kind not in ("log", "decision"):
-        raise ValueError("kind must be one of log, decision")
-    if not isinstance(text, str):
-        raise ValueError("text must be a string")
+    why = args.get("why", "")
+    status = args.get("status", "ok")
+    tags = args.get("tags", [])
+    parent_id = args.get("parent_id", None)
+
+    if kind not in VALID_KINDS:
+        raise ValueError("kind must be one of " + ", ".join(VALID_KINDS))
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("text must be a non-empty string")
     if not isinstance(evidence, str):
         raise ValueError("evidence must be a string")
     if not isinstance(agent, str):
         raise ValueError("agent must be a string")
+    if not isinstance(why, str):
+        raise ValueError("why must be a string")
+    if status not in VALID_STATUSES:
+        raise ValueError("status must be one of " + ", ".join(VALID_STATUSES))
+    if not isinstance(tags, list) or any(not isinstance(t, str) for t in tags):
+        raise ValueError("tags must be an array of string")
+    if parent_id is not None and (not isinstance(parent_id, int) or isinstance(parent_id, bool)):
+        raise ValueError("parent_id must be an integer or null")
+
     ts = iso_now()
-    fname = "LOG.md" if kind == "log" else "DECISIONS.md"
     with file_lock(root):
-        ensure_dirs(root)
-        path = os.path.join(root, fname)
-        s = "## " + ts + "[ " + agent + " ] " + text + "\n"
-        if evidence:
-            s = s + "evidence: " + evidence + "\n"
-        s = s + "\n"
-        f = open(path, "a", encoding="utf-8")
-        try:
-            f.write(s)
-        finally:
-            f.close()
-    return "APPENDED"
+        with open_db(root) as conn:
+            goal_id = _active_goal_id(conn)
+            if parent_id is not None:
+                exists = conn.execute(
+                    "SELECT 1 FROM ledger_entries WHERE id = ?", (parent_id,)
+                ).fetchone()
+                if exists is None:
+                    raise ValueError("parent_id %d does not exist" % parent_id)
+            conn.execute("BEGIN")
+            try:
+                cur = conn.execute(
+                    """
+                    INSERT INTO ledger_entries
+                        (kind, agent, summary, why, evidence, status, tags_json, goal_id, session_id, parent_entry_id, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        kind,
+                        agent.strip(),
+                        text.strip(),
+                        why.strip(),
+                        evidence.strip(),
+                        status,
+                        json.dumps(tags),
+                        goal_id,
+                        session_id,
+                        parent_id,
+                        ts,
+                    ),
+                )
+                entry_id = cur.lastrowid
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            _sync_ledger_md(conn, root, "decision" if kind == "decision" else "log")
+    return "APPENDED id={id} kind={kind} status={status} root={root}".format(
+        id=entry_id, kind=kind, status=status, root=root
+    )
 
 
-def do_evolution_search(root, args):
+def _fts_query_expr(raw_query):
+    tokens = re.findall(r"[A-Za-z0-9_]+", raw_query)
+    if not tokens:
+        return None
+    return " AND ".join('"' + t + '"' for t in tokens)
+
+
+def do_ledger_query(root, args, session_id=""):
+    if args is None:
+        args = {}
+    if not isinstance(args, dict):
+        raise ValueError("arguments must be an object")
+    query = args.get("query", "")
+    kind = args.get("kind", "")
+    agent = args.get("agent", "")
+    status = args.get("status", "")
+    q_session = args.get("session_id", "")
+    since = args.get("since", "")
+    limit = args.get("limit", 20)
+
+    for k, val in (("query", query), ("kind", kind), ("agent", agent), ("status", status), ("session_id", q_session), ("since", since)):
+        if not isinstance(val, str):
+            raise ValueError(k + " must be a string")
+    if kind and kind not in VALID_KINDS:
+        raise ValueError("kind must be one of " + ", ".join(VALID_KINDS))
+    if status and status not in VALID_STATUSES:
+        raise ValueError("status must be one of " + ", ".join(VALID_STATUSES))
+    if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
+        raise ValueError("limit must be a positive integer")
+    limit = min(limit, 200)
+
+    where = []
+    params = []
+    use_fts = False
+    fts_expr = _fts_query_expr(query) if query.strip() else None
+
+    if kind:
+        where.append("e.kind = ?")
+        params.append(kind)
+    if agent:
+        where.append("e.agent = ?")
+        params.append(agent)
+    if status:
+        where.append("e.status = ?")
+        params.append(status)
+    if q_session:
+        where.append("e.session_id = ?")
+        params.append(q_session)
+    if since:
+        where.append("e.created_at >= ?")
+        params.append(since)
+
+    with file_lock(root):
+        with open_db(root) as conn:
+            rows = []
+            if fts_expr:
+                use_fts = True
+                fts_where = ["ledger_fts MATCH ?"] + where
+                fts_params = [fts_expr] + params + [limit]
+                sql = (
+                    "SELECT e.* FROM ledger_entries e "
+                    "JOIN ledger_fts ON ledger_fts.rowid = e.id "
+                    "WHERE " + " AND ".join(fts_where) + " "
+                    "ORDER BY e.id DESC LIMIT ?"
+                )
+                rows = conn.execute(sql, fts_params).fetchall()
+            if not rows and query.strip():
+                like_val = "%" + query.strip() + "%"
+                like_where = ["(e.summary LIKE ? OR e.why LIKE ? OR e.evidence LIKE ? OR e.agent LIKE ?)"] + where
+                like_params = [like_val, like_val, like_val, like_val] + params + [limit]
+                sql = (
+                    "SELECT e.* FROM ledger_entries e "
+                    "WHERE " + " AND ".join(like_where) + " "
+                    "ORDER BY e.id DESC LIMIT ?"
+                )
+                rows = conn.execute(sql, like_params).fetchall()
+            elif not use_fts:
+                clause = ("WHERE " + " AND ".join(where)) if where else ""
+                sql = "SELECT e.* FROM ledger_entries e " + clause + " ORDER BY e.id DESC LIMIT ?"
+                rows = conn.execute(sql, params + [limit]).fetchall()
+
+    if not rows:
+        return "NO_LEDGER_MATCHES root=" + root
+    ordered = list(reversed(rows))
+    header = "[memory_root: {root} | matches: {cnt}]".format(root=root, cnt=len(ordered))
+    return header + "\n\n" + "\n\n".join(_format_ledger_entry(r) for r in ordered) + "\n"
+
+
+def _build_summary(conn, root, recent_limit=10):
+    goal = conn.execute(
+        "SELECT id, user_ask, approved, created_at FROM goals WHERE status = 'active' ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    state = conn.execute(
+        "SELECT current_step, next_step, updated_at FROM state_snapshots ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    open_pending = conn.execute(
+        "SELECT COUNT(*) FROM pending_items WHERE status = 'open'"
+    ).fetchone()[0]
+    total_entries = conn.execute("SELECT COUNT(*) FROM ledger_entries").fetchone()[0]
+    by_kind = conn.execute(
+        "SELECT kind, COUNT(*) AS c FROM ledger_entries GROUP BY kind ORDER BY c DESC"
+    ).fetchall()
+    by_agent = conn.execute(
+        "SELECT COALESCE(NULLIF(agent, ''), 'unknown') AS ag, COUNT(*) AS c FROM ledger_entries GROUP BY ag ORDER BY c DESC"
+    ).fetchall()
+    recent = conn.execute(
+        "SELECT * FROM (SELECT * FROM ledger_entries ORDER BY id DESC LIMIT ?) ORDER BY id ASC",
+        (recent_limit,),
+    ).fetchall()
+
+    lines = [
+        "memory_root: " + root,
+        "db_path: " + os.path.join(root, "ledger.db"),
+        "active_goal: " + (
+            "#{id} ({app}) {ask}".format(
+                id=goal["id"], app=goal["approved"], ask=goal["user_ask"].splitlines()[0][:160]
+            )
+            if goal is not None
+            else "NO_GOAL_SET"
+        ),
+        "latest_state: " + (
+            "{step} (updated {ts})".format(step=state["current_step"], ts=state["updated_at"])
+            if state is not None
+            else "NO_STATE"
+        ),
+        "open_pending: " + str(open_pending),
+        "total_ledger_entries: " + str(total_entries),
+        "by_kind: " + (", ".join("{0}={1}".format(r["kind"], r["c"]) for r in by_kind) or "none"),
+        "by_agent: " + (", ".join("{0}={1}".format(r["ag"], r["c"]) for r in by_agent) or "none"),
+    ]
+    if recent:
+        lines.append("")
+        lines.append("recent_entries:")
+        for r in recent:
+            lines.append(_format_ledger_entry(r))
+    return "\n".join(lines) + "\n"
+
+
+def do_ledger_summary(root, args, session_id=""):
+    if args is None:
+        args = {}
+    if not isinstance(args, dict):
+        raise ValueError("arguments must be an object")
+    recent_limit = args.get("recent_limit", 10)
+    if not isinstance(recent_limit, int) or isinstance(recent_limit, bool) or recent_limit < 1:
+        raise ValueError("recent_limit must be a positive integer")
+    recent_limit = min(recent_limit, 50)
+    with file_lock(root):
+        with open_db(root) as conn:
+            return _build_summary(conn, root, recent_limit=recent_limit)
+
+
+def do_evolution_search(root, args, session_id=""):
     if not isinstance(args, dict):
         raise ValueError("arguments must be an object")
     if "query" not in args:
@@ -261,44 +1129,38 @@ def do_evolution_search(root, args):
         raise ValueError("query must be a string")
     if not isinstance(limit, int) or isinstance(limit, bool):
         raise ValueError("limit must be an int")
+
     with file_lock(root):
-        evo_path = os.path.join(root, "EVOLUTION.md")
-        if not os.path.exists(evo_path):
-            return "NO_EVOLUTION_ENTRIES"
-        raw = read_text(evo_path)
-    entries = []
-    current = None
-    for line in raw.splitlines():
-        if line.startswith("## "):
-            if current is not None:
-                entries.append(current)
-            current = line
-        else:
-            if current is not None:
-                current = current + "\n" + line
-    if current is not None:
-        entries.append(current)
-    # drop entries that are empty/whitespace only
-    entries = [e for e in entries if e.strip() != ""]
-    if not entries:
+        with open_db(root) as conn:
+            rows = conn.execute("SELECT * FROM evolution_entries ORDER BY id ASC").fetchall()
+    if not rows:
         return "NO_EVOLUTION_ENTRIES"
+
     qtokens = set(re.findall(r"[a-z0-9]+", query.lower()))
     scored = []
-    for idx, entry in enumerate(entries):
+    for idx, r in enumerate(rows):
+        tools = json.loads(r["tools_requested_json"])
+        tools_str = ",".join(tools) if tools else "none"
+        outcome_str = r["outcome"] if r["outcome"] else "-"
+        entry = "## {ts} | task: {task} | tools: {tools} | decision: {dec} | reason: {reason} | outcome: {out}".format(
+            ts=r["created_at"],
+            task=r["task"],
+            tools=tools_str,
+            dec=r["decision"],
+            reason=r["reason"],
+            out=outcome_str,
+        )
         etokens = set(re.findall(r"[a-z0-9]+", entry.lower()))
         score = len(qtokens & etokens)
         scored.append((score, idx, entry))
     scored.sort(key=lambda t: (-t[0], t[1]))
     top = scored[:limit] if limit >= 0 else []
-    lines = []
-    for score, idx, entry in top:
-        lines.append(str(score) + " | " + entry.strip())
-    if not lines:
+    if not top:
         return "NO_EVOLUTION_ENTRIES"
-    return "\n\n".join(lines)
+    return "\n\n".join(str(score) + " | " + entry for score, _, entry in top)
 
 
-def do_evolution_record(root, args):
+def do_evolution_record(root, args, session_id=""):
     if not isinstance(args, dict):
         raise ValueError("arguments must be an object")
     for k in ("task", "decision", "reason"):
@@ -315,35 +1177,37 @@ def do_evolution_record(root, args):
         raise ValueError("decision must be one of allowed, denied, mixed, none")
     if not isinstance(reason, str):
         raise ValueError("reason must be a string")
-    if not isinstance(tools_requested, list):
+    if not isinstance(tools_requested, list) or any(not isinstance(t, str) for t in tools_requested):
         raise ValueError("tools_requested must be an array of string")
-    for t in tools_requested:
-        if not isinstance(t, str):
-            raise ValueError("tools_requested must be an array of string")
     if not isinstance(outcome, str):
         raise ValueError("outcome must be a string")
+
     ts = iso_now()
-    tools_str = ",".join(tools_requested) if tools_requested else "none"
-    outcome_str = outcome if outcome else "-"
     with file_lock(root):
-        ensure_dirs(root)
-        path = os.path.join(root, "EVOLUTION.md")
-        s = "## " + ts + " | task: " + task + " | tools: " + tools_str + " | decision: " + decision + " | reason: " + reason + " | outcome: " + outcome_str + "\n"
-        f = open(path, "a", encoding="utf-8")
-        try:
-            f.write(s)
-        finally:
-            f.close()
-    return "EVOLUTION_RECORDED"
+        with open_db(root) as conn:
+            conn.execute("BEGIN")
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO evolution_entries (task, decision, reason, tools_requested_json, outcome, session_id, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (task, decision, reason, json.dumps(tools_requested), outcome, session_id, ts),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            _sync_evolution_md(conn, root)
+    return "EVOLUTION_RECORDED root=" + root
 
 
-def do_pending_add(root, args):
+def do_pending_add(root, args, session_id=""):
     if not isinstance(args, dict):
         raise ValueError("arguments must be an object")
-    if "question" not in args:
-        raise ValueError("missing required argument: question")
-    if "category" not in args:
-        raise ValueError("missing required argument: category")
+    for k in ("question", "category"):
+        if k not in args:
+            raise ValueError("missing required argument: " + k)
     question = args["question"]
     category = args["category"]
     why = args.get("why", "")
@@ -356,37 +1220,56 @@ def do_pending_add(root, args):
         raise ValueError("why must be a string")
     if not isinstance(context, str):
         raise ValueError("context must be a string")
+
     ts = iso_now()
     with file_lock(root):
-        ensure_dirs(root)
-        path = os.path.join(root, "PENDING.md")
-        s = "### " + ts + " [" + category + "] " + question + "\nwhy: " + why + "\ncontext: " + context + "\n\n"
-        f = open(path, "a", encoding="utf-8")
-        try:
-            f.write(s)
-        finally:
-            f.close()
-        body = read_text(path)
-        if body.startswith("# PENDING (empty)"):
-            body = "# PENDING (open)" + body[len("# PENDING (empty)"):]
-            with open(path, "w", encoding="utf-8") as fh:
-                fh.write(body)
-        count = sum(1 for ln in body.splitlines() if ln.startswith("###"))
-    return s + "count: " + str(count)
+        with open_db(root) as conn:
+            conn.execute("BEGIN")
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO pending_items (category, question, why, context, status, session_id, created_at)
+                    VALUES (?, ?, ?, ?, 'open', ?, ?)
+                    """,
+                    (category, question, why, context, session_id, ts),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            count = conn.execute(
+                "SELECT COUNT(*) FROM pending_items WHERE status = 'open'"
+            ).fetchone()[0]
+            _sync_pending_md(conn, root)
+    entry = "### {ts} [{cat}] {q}\nwhy: {why}\ncontext: {ctx}\n\ncount: {cnt}".format(
+        ts=ts, cat=category, q=question, why=why, ctx=context, cnt=count
+    )
+    return entry
 
 
-def do_pending_get(root, args):
+def do_pending_get(root, args, session_id=""):
     with file_lock(root):
-        path = os.path.join(root, "PENDING.md")
-        if not os.path.exists(path):
-            return "NO_PENDING"
-        body = read_text(path)
-        if not any(ln.startswith("###") for ln in body.splitlines()):
-            return "NO_PENDING"
-        return body
+        with open_db(root) as conn:
+            rows = conn.execute(
+                "SELECT * FROM pending_items WHERE status = 'open' ORDER BY id ASC"
+            ).fetchall()
+            if not rows:
+                return "NO_PENDING"
+            blocks = ["# PENDING (open)"]
+            for r in rows:
+                blocks.append(
+                    "### {ts} [{cat}] {q}\nwhy: {why}\ncontext: {ctx}".format(
+                        ts=r["created_at"],
+                        cat=r["category"],
+                        q=r["question"],
+                        why=r["why"],
+                        ctx=r["context"],
+                    )
+                )
+            return "\n\n".join(blocks) + "\n"
 
 
-def do_pending_clear(root, args):
+def do_pending_clear(root, args, session_id=""):
     if not isinstance(args, dict):
         raise ValueError("arguments must be an object")
     if "confirmed_summary" not in args:
@@ -394,46 +1277,66 @@ def do_pending_clear(root, args):
     confirmed_summary = args["confirmed_summary"]
     if not isinstance(confirmed_summary, str):
         raise ValueError("confirmed_summary must be a string")
+
     ts = iso_now()
     with file_lock(root):
-        ensure_dirs(root)
         ppath = os.path.join(root, "PENDING.md")
-        prev = ""
-        has_content = False
-        if os.path.exists(ppath):
-            prev = read_text(ppath)
-            if prev.strip() != "":
-                has_content = True
-        if has_content:
-            arch = os.path.join(root, "archive", "PENDING-" + compact_now() + ".md")
-            os.rename(ppath, arch)
-            result = prev
-        else:
-            if not os.path.exists(ppath):
-                result = "NONE"
+        with open_db(root) as conn:
+            rows = conn.execute(
+                "SELECT * FROM pending_items WHERE status = 'open' ORDER BY id ASC"
+            ).fetchall()
+            if rows:
+                prev_blocks = ["# PENDING (open)"]
+                for r in rows:
+                    prev_blocks.append(
+                        "### {ts} [{cat}] {q}\nwhy: {why}\ncontext: {ctx}".format(
+                            ts=r["created_at"],
+                            cat=r["category"],
+                            q=r["question"],
+                            why=r["why"],
+                            ctx=r["context"],
+                        )
+                    )
+                result = "\n\n".join(prev_blocks) + "\n"
             else:
-                cur = read_text(ppath) if os.path.exists(ppath) else ""
-                result = cur if cur.strip() != "" else "NONE"
-                if result != "NONE":
-                    pass
-                else:
-                    result = "NONE"
-        with open(ppath, "w", encoding="utf-8") as f:
-            f.write("# PENDING (empty)\n")
-        log_path = os.path.join(root, "LOG.md")
-        s = "## " + ts + " [pending] cleared after compiled confirmation: " + confirmed_summary + "\n\n"
-        f2 = open(log_path, "a", encoding="utf-8")
-        try:
-            f2.write(s)
-        finally:
-            f2.close()
-        return result
+                result = "NONE"
 
+            if os.path.exists(ppath) and rows:
+                arch = os.path.join(root, "archive", "PENDING-" + compact_now() + ".md")
+                os.replace(ppath, arch)
+
+            goal_id = _active_goal_id(conn)
+            conn.execute("BEGIN")
+            try:
+                conn.execute(
+                    "UPDATE pending_items SET status = 'cleared', confirmed_summary = ?, cleared_at = ? WHERE status = 'open'",
+                    (confirmed_summary, ts),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO ledger_entries (kind, agent, summary, why, evidence, status, tags_json, goal_id, session_id, created_at)
+                    VALUES ('log', 'pending', ?, '', '', 'info', '["pending"]', ?, ?, ?)
+                    """,
+                    ("cleared after compiled confirmation: " + confirmed_summary, goal_id, session_id, ts),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            _sync_pending_md(conn, root)
+            _sync_ledger_md(conn, root, "log")
+    return result
+
+
+PROJECT_DIR_PROP = {
+    "type": "string",
+    "description": "Active project working directory path (stores team memory & SQLite ledger in <project_dir>/.memory/ledger.db). Always pass this so each project has its own isolated ledger.",
+}
 
 TOOLS = [
     {
         "name": "goal_set",
-        "description": "Set the team goal, archiving any existing GOAL.md",
+        "description": "Set the active project goal in SQLite ledger + GOAL.md, archiving any prior active goal.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -441,18 +1344,22 @@ TOOLS = [
                 "expansion": {"type": "string"},
                 "boundaries": {"type": "array", "items": {"type": "string"}},
                 "approved": {"type": "string", "enum": ["pending", "yes", "no"], "default": "pending"},
+                "project_dir": PROJECT_DIR_PROP,
             },
             "required": ["user_ask", "expansion", "boundaries"],
         },
     },
     {
         "name": "goal_get",
-        "description": "Get the current GOAL.md content or NO_GOAL_SET",
-        "inputSchema": {"type": "object", "properties": {}},
+        "description": "Get the active project's GOAL or NO_GOAL_SET.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"project_dir": PROJECT_DIR_PROP},
+        },
     },
     {
         "name": "state_update",
-        "description": "Overwrite STATE.md with current progress",
+        "description": "Record a new state checkpoint in SQLite ledger and sync STATE.md.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -461,13 +1368,14 @@ TOOLS = [
                 "next_step": {"type": "string", "default": ""},
                 "evidence": {"type": "array", "items": {"type": "string"}, "default": []},
                 "unverified": {"type": "array", "items": {"type": "string"}, "default": []},
+                "project_dir": PROJECT_DIR_PROP,
             },
             "required": ["current_step"],
         },
     },
     {
         "name": "context_read",
-        "description": "Read memory files (goal, state, decisions, log, user, evolution, pending, all)",
+        "description": "Read project memory sections (goal, state, decisions, log, user, evolution, pending, summary, all).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -475,39 +1383,75 @@ TOOLS = [
                     "type": "array",
                     "items": {"type": "string"},
                     "default": ["all"],
-                }
+                },
+                "limit": {"type": "integer", "default": 25},
+                "project_dir": PROJECT_DIR_PROP,
             },
         },
     },
     {
         "name": "ledger_append",
-        "description": "Append to LOG.md or DECISIONS.md",
+        "description": "Append a structured entry to the project's SQLite ledger (and sync LOG.md or DECISIONS.md).",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "kind": {"type": "string", "enum": ["log", "decision"]},
-                "text": {"type": "string"},
-                "evidence": {"type": "string", "default": ""},
-                "agent": {"type": "string", "default": ""},
+                "kind": {"type": "string", "enum": list(VALID_KINDS)},
+                "text": {"type": "string", "description": "Concise one-line summary of action/decision and result."},
+                "evidence": {"type": "string", "default": "", "description": "Observed command output, file:line, URL, or hash."},
+                "agent": {"type": "string", "default": "", "description": "Role name of the calling agent (e.g. orchestrator, coder, researcher)."},
+                "why": {"type": "string", "default": "", "description": "Rationale (recommended for kind=decision or handoff)."},
+                "status": {"type": "string", "enum": list(VALID_STATUSES), "default": "ok"},
+                "tags": {"type": "array", "items": {"type": "string"}, "default": []},
+                "parent_id": {"type": ["integer", "null"], "default": None},
+                "project_dir": PROJECT_DIR_PROP,
             },
             "required": ["kind", "text"],
         },
     },
     {
+        "name": "ledger_query",
+        "description": "Search and filter the project's SQLite ledger using FTS5 and structured filters.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "default": ""},
+                "kind": {"type": "string", "enum": list(VALID_KINDS)},
+                "agent": {"type": "string", "default": ""},
+                "status": {"type": "string", "enum": list(VALID_STATUSES)},
+                "session_id": {"type": "string", "default": ""},
+                "since": {"type": "string", "default": ""},
+                "limit": {"type": "integer", "default": 20},
+                "project_dir": PROJECT_DIR_PROP,
+            },
+        },
+    },
+    {
+        "name": "ledger_summary",
+        "description": "Get a compact SQLite summary of the project's goal, state, ledger counts, and recent entries.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "recent_limit": {"type": "integer", "default": 10},
+                "project_dir": PROJECT_DIR_PROP,
+            },
+        },
+    },
+    {
         "name": "evolution_search",
-        "description": "Search EVOLUTION.md entries by token overlap",
+        "description": "Search evolution precedents by token overlap.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "query": {"type": "string"},
                 "limit": {"type": "integer", "default": 5},
+                "project_dir": PROJECT_DIR_PROP,
             },
             "required": ["query"],
         },
     },
     {
         "name": "evolution_record",
-        "description": "Append a record to EVOLUTION.md",
+        "description": "Record a precedent-worthy outcome in SQLite + EVOLUTION.md.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -516,13 +1460,14 @@ TOOLS = [
                 "reason": {"type": "string"},
                 "tools_requested": {"type": "array", "items": {"type": "string"}, "default": []},
                 "outcome": {"type": "string", "default": ""},
+                "project_dir": PROJECT_DIR_PROP,
             },
             "required": ["task", "decision", "reason"],
         },
     },
     {
         "name": "pending_add",
-        "description": "Append a question to PENDING.md and return entry count",
+        "description": "Add an open authorization/system question to SQLite + PENDING.md.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -530,22 +1475,27 @@ TOOLS = [
                 "category": {"type": "string", "enum": ["tool-install", "system", "other"]},
                 "why": {"type": "string", "default": ""},
                 "context": {"type": "string", "default": ""},
+                "project_dir": PROJECT_DIR_PROP,
             },
             "required": ["question", "category"],
         },
     },
     {
         "name": "pending_get",
-        "description": "Get PENDING.md content or NO_PENDING",
-        "inputSchema": {"type": "object", "properties": {}},
+        "description": "Get open pending items or NO_PENDING.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"project_dir": PROJECT_DIR_PROP},
+        },
     },
     {
         "name": "pending_clear",
-        "description": "Archive PENDING.md, reset it, and log the clearance",
+        "description": "Mark open pending items cleared, archive PENDING.md, and log clearance.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "confirmed_summary": {"type": "string"},
+                "project_dir": PROJECT_DIR_PROP,
             },
             "required": ["confirmed_summary"],
         },
@@ -558,6 +1508,8 @@ HANDLERS = {
     "state_update": do_state_update,
     "context_read": do_context_read,
     "ledger_append": do_ledger_append,
+    "ledger_query": do_ledger_query,
+    "ledger_summary": do_ledger_summary,
     "evolution_search": do_evolution_search,
     "evolution_record": do_evolution_record,
     "pending_add": do_pending_add,
@@ -566,7 +1518,7 @@ HANDLERS = {
 }
 
 
-def handle_message(msg, root):
+def handle_message(msg, cli_root=None):
     method = msg.get("method") if isinstance(msg, dict) else None
     has_id = isinstance(msg, dict) and "id" in msg
     req_id = msg.get("id") if isinstance(msg, dict) else None
@@ -587,7 +1539,7 @@ def handle_message(msg, root):
             "result": {
                 "protocolVersion": pv,
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "memory", "version": "1.0.0"},
+                "serverInfo": {"name": "memory", "version": "2.0.0"},
             },
         }
     if method == "ping":
@@ -605,23 +1557,17 @@ def handle_message(msg, root):
         try:
             if name not in HANDLERS:
                 raise ValueError("unknown tool: %r" % (name,))
-            eff_root = root
-            try:
-                meta = params.get("_meta") if isinstance(params, dict) else None
-                sid = meta.get("opencode/session-id") if isinstance(meta, dict) else None
-                if isinstance(sid, str) and sid and re.match(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$", sid):
-                    eff_root = os.path.join(root, "sessions", sid)
-            except Exception:
-                eff_root = root
-            text = HANDLERS[name](eff_root, arguments)
+            eff_root = resolve_memory_root(arguments, cli_root=cli_root)
+            meta = params.get("_meta") if isinstance(params, dict) else None
+            sid = meta.get("opencode/session-id") if isinstance(meta, dict) else ""
+            if not isinstance(sid, str):
+                sid = ""
+            text = HANDLERS[name](eff_root, arguments, session_id=sid)
             if not isinstance(text, str):
                 text = str(text)
             return {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": text}]}}
         except Exception as e:
-            try:
-                emsg = str(e) if str(e) else repr(e)
-            except Exception:
-                emsg = "error"
+            emsg = str(e) if str(e) else repr(e)
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -634,10 +1580,9 @@ def handle_message(msg, root):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--root", default=DEFAULT_ROOT)
+    parser.add_argument("--root", default=None, help="Optional fallback .memory root if project_dir is omitted")
     args = parser.parse_args()
-    root = args.root
-    ensure_dirs(root)
+    cli_root = args.root
     stdin = sys.stdin
     stdout = sys.stdout
     while True:
@@ -654,12 +1599,9 @@ def main():
             stdout.flush()
             continue
         try:
-            resp = handle_message(msg, root)
+            resp = handle_message(msg, cli_root=cli_root)
         except Exception as e:
-            try:
-                rid = msg.get("id") if isinstance(msg, dict) and "id" in msg else None
-            except Exception:
-                rid = None
+            rid = msg.get("id") if isinstance(msg, dict) and "id" in msg else None
             if rid is None and not (isinstance(msg, dict) and "id" in msg):
                 continue
             resp = {"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": "Internal error: " + str(e)}}

@@ -121,3 +121,9 @@ Output (sketch): dir `.config/opencode/skills/echo-args/SKILL.md` + `echo-args.s
 - Every decision, small or big, must be grounded in at least one of: (1) a cited source (file:line, URL + anchor, command output), (2) an explicit logical derivation whose premises are shown, (3) plain commonsense causal reasoning spelled out in words.
 - "Logic" here means absolute, unbiased logic — never "what is mainstream", "what is commonly accepted", or "what most people believe". Consensus is not evidence. When consensus and evidence conflict, evidence wins, and you say so explicitly.
 - Always separate KNOW (observed/cited) from INFER (derived — show the chain) from UNKNOWN (labeled as such). A confident tone never substitutes for grounding.
+
+## 7. Memory & ledger rules (MCP server `memory`)
+
+Team memory and the SQLite ledger (`ledger.db`) live ONLY in `<project_dir>/.memory/` (the active project's working directory). Use `context_read`, `goal_get`, `ledger_append`, `ledger_query`, `pending_add` and **always pass `project_dir="<active project working directory>"`**. Fallback if MCP is down: read/write `<project_dir>/.memory/` directly (`LOG.md` format: `## <ISO-UTC> [<agent>] [<kind>/<status>] <summary>\nevidence: <evidence>\n\n`).
+- **Start:** pair `context_read(files=["goal","state","user"], project_dir="<dir>")` + `goal_get(project_dir="<dir>")` in one message.
+- **Before final report (ONLY AFTER Step 7 tests finish and outputs are observed):** `ledger_append(kind="log", text="<one line: skill built/registered + test result>", evidence="<paths + test outputs>", agent="skill-smith", status="ok|warn|fail", project_dir="<dir>")`. Never write `GOAL`/`STATE`/`DECISIONS`/`USER` directly.

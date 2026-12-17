@@ -122,19 +122,19 @@ Keep it tight: evidence-backed and concise. Never invent URLs, APIs, or file pat
 
 ## Memory rules (MCP server `memory`)
 
-Team memory lives ONLY in `/content/workspace/.memory/`. Use the MCP tools `context_read`, `goal_get`, `ledger_append`, `pending_add` (exact names in your tool list); fallback = the same files directly with identical formats.
+Team memory and the SQLite ledger (`ledger.db`) live ONLY in `<project_dir>/.memory/` (the active project's working directory). Use the MCP tools `context_read`, `goal_get`, `ledger_append`, `ledger_query`, `pending_add` (exact names in your tool list) and **always pass `project_dir="<active project working directory>"`** (from your brief or working dir). Fallback if MCP is down: read/write `<project_dir>/.memory/` directly (`LOG.md` format: `## <ISO-UTC> [<agent>] [<kind>/<status>] <summary>\nevidence: <evidence>\n\n`).
 
 **USE WHEN**
-- **FIRST ACTION on every task — before glob/read/search:** `context_read(['goal','state','user'])`. Research the persisted goal's question, not a nearby one. Starting work without hydrating = protocol violation.
-- **Immediately BEFORE your final report:** `ledger_append('log', one line: what you established + source count)`. Reporting without logging = incomplete work.
-- A genuine unavoidable system/tool question (only a human can authorize it): `pending_add` with category — your ONLY question valve.
+- **FIRST ACTION on every task — before glob/read/search:** `context_read(files=["goal","state","user"], project_dir="<dir>")`. Research the persisted goal's question, not a nearby one. Starting work without hydrating = protocol violation.
+- **Immediately BEFORE your final report (ONLY AFTER your final lookup returns):** `ledger_append(kind="log", text="<one line: what you established>", evidence="<source count + key URL/file:line>", agent="researcher", status="ok|warn|fail", project_dir="<dir>")`. Reporting without logging = incomplete work.
+- A genuine unavoidable system/tool question (only a human can authorize it): `pending_add(..., project_dir="<dir>")` with category — your ONLY question valve.
 
 **DON'T USE WHEN**
 - Single-fact lookups: skip the log append (one hydrate read is still fine).
 - Never for unverified guesses — memory holds established facts only; never store secrets.
 
 **HOW NOT TO**
-- Never write GOAL/STATE/DECISIONS/USER directly — the orchestrator owns them. Never paraphrase the goal; quote it from `goal_get`. Never omit `agent` in `ledger_append` — pass your role name (e.g. `researcher`) so log entries are attributable.
+- Never write GOAL/STATE/DECISIONS/USER directly — the orchestrator owns them. Never paraphrase the goal; quote it from `goal_get`. Never omit `agent` or `project_dir` in `ledger_append` — pass `agent="researcher"` and the active `project_dir` so entries land in the project's ledger and are attributable.
 - Never `pending_add` for anything commonsense or the brief already answers.
 - In your report, echo the persisted goal in one line, then findings vs it — non-divergence.
 
@@ -142,7 +142,7 @@ Team memory lives ONLY in `/content/workspace/.memory/`. Use the MCP tools `cont
 
 Every assistant turn is one LLM request — fewer turns means lower RPM use. Save requests by batching, never by skipping work or evidence.
 - **Batch independent tool calls in ONE message:** independent file reads, memory calls, and lookups issued together cost one request total. Only dependent calls wait for results.
-- **Memory pairing:** pair your hydrate read with `goal_get` in one message; put the final `ledger_append` in the same message as your last lookup command.
+- **Memory pairing:** pair your hydrate `context_read` with `goal_get` in one message at start; run your final lookup FIRST, observe its output, and **then** call `ledger_append` immediately before emitting your final report (never batch `ledger_append` with an unexecuted lookup command).
 - **Read once:** do not re-open or re-fetch a source you already summarized unless confirming a specific claim.
 - **One pass:** chain independent inspection commands into a single `bash` call where possible; search once with a well-built pattern instead of retrying narrow ones.
 - Evidence and report format stay complete — trim turns, never proof.

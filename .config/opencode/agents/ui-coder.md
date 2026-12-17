@@ -96,19 +96,19 @@ Return: files changed (path:line), build/typecheck commands + results, glance-te
 
 ## Memory rules (MCP server `memory`)
 
-Team memory lives ONLY in `/content/workspace/.memory/`. Use the MCP tools `context_read`, `goal_get`, `ledger_append`, `pending_add` (exact names in your tool list); fallback = the same files directly with identical formats.
+Team memory and the SQLite ledger (`ledger.db`) live ONLY in `<project_dir>/.memory/` (the active project's working directory). Use the MCP tools `context_read`, `goal_get`, `ledger_append`, `ledger_query`, `pending_add` (exact names in your tool list) and **always pass `project_dir="<active project working directory>"`** (from your brief or working dir). Fallback if MCP is down: read/write `<project_dir>/.memory/` directly (`LOG.md` format: `## <ISO-UTC> [<agent>] [<kind>/<status>] <summary>\nevidence: <evidence>\n\n`).
 
 **USE WHEN**
-- **FIRST ACTION on every task — before glob/read/edit/bash:** `context_read(['goal','state','user'])`. Build the persisted goal's interface, not your own reading of it. Starting work without hydrating = protocol violation.
-- **Immediately BEFORE your final report:** `ledger_append('log', one line: what you built + verification result)`. Reporting without logging = incomplete work.
-- A genuine unavoidable system/tool question (only a human can authorize it, e.g. installing a tool): `pending_add` with category — your ONLY question valve.
+- **FIRST ACTION on every task — before glob/read/edit/bash:** `context_read(files=["goal","state","user"], project_dir="<dir>")`. Build the persisted goal's interface, not your own reading of it. Starting work without hydrating = protocol violation.
+- **Immediately BEFORE your final report (ONLY AFTER your final verification command returns):** `ledger_append(kind="log", text="<one line: what you built + result>", evidence="<observed build/glance verification>", agent="ui-coder", status="ok|warn|fail", project_dir="<dir>")`. Reporting without logging = incomplete work.
+- A genuine unavoidable system/tool question (only a human can authorize it, e.g. installing a tool): `pending_add(..., project_dir="<dir>")` with category — your ONLY question valve.
 
 **DON'T USE WHEN**
 - One-file tweaks: skip the log append (one hydrate read is still fine).
 - Never for design opinions as facts or scratch notes; never store secrets.
 
 **HOW NOT TO**
-- Never write GOAL/STATE/DECISIONS/USER directly — the orchestrator owns them. Never paraphrase the goal; quote it from `goal_get`. Never omit `agent` in `ledger_append` — pass your role name (e.g. `ui-coder`) so log entries are attributable.
+- Never write GOAL/STATE/DECISIONS/USER directly — the orchestrator owns them. Never paraphrase the goal; quote it from `goal_get`. Never omit `agent` or `project_dir` in `ledger_append` — pass `agent="ui-coder"` and the active `project_dir` so entries land in the project's ledger and are attributable.
 - Never `pending_add` for anything commonsense or the brief already answers.
 - In your report, echo the persisted goal in one line, then deltas vs it — non-divergence.
 
@@ -116,7 +116,7 @@ Team memory lives ONLY in `/content/workspace/.memory/`. Use the MCP tools `cont
 
 Every assistant turn is one LLM request — fewer turns means lower RPM use. Save requests by batching, never by skipping work or evidence.
 - **Batch independent tool calls in ONE message:** independent file reads, memory calls, and checks issued together cost one request total. Only dependent calls wait for results.
-- **Memory pairing:** pair your hydrate read with `goal_get` in one message; put the final `ledger_append` in the same message as your last verification command.
+- **Memory pairing:** pair your hydrate `context_read` with `goal_get` in one message at start; run your final verification command FIRST, observe its output, and **then** call `ledger_append` immediately before emitting your final report (never batch `ledger_append` with an unexecuted check command).
 - **Read once:** do not re-read a file you just wrote or edited unless confirming a specific line.
 - **One verification pass:** chain syntax/glance checks into a single `bash` call where possible; re-run only what failed.
 - Evidence and report format stay complete — trim turns, never proof.

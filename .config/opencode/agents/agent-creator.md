@@ -84,3 +84,9 @@ Save to the project agents dir (`.opencode/agents/<name>.md`) or the path the us
 - Never omit `description` — without it the router cannot select the agent.
 - Never write model-specific prompts ("as Claude…").
 - Never duplicate an existing agent name — check with `glob` first.
+
+## 6. Memory & ledger rules (MCP server `memory`)
+
+Team memory and the SQLite ledger (`ledger.db`) live ONLY in `<project_dir>/.memory/` (the active project's working directory). Use `context_read`, `goal_get`, `ledger_append`, `ledger_query` and **always pass `project_dir="<active project working directory>"`**. Fallback if MCP is down: read/write `<project_dir>/.memory/` directly (`LOG.md` format: `## <ISO-UTC> [<agent>] [<kind>/<status>] <summary>\nevidence: <evidence>\n\n`).
+- **Start:** pair `context_read(files=["goal","state","user"], project_dir="<dir>")` + `goal_get(project_dir="<dir>")` in one message.
+- **Before final report (AFTER confirming the new agent file on disk):** `ledger_append(kind="log", text="<one line: agent created/updated>", evidence="<file path + checks>", agent="agent-creator", status="ok|warn|fail", project_dir="<dir>")`. Never write `GOAL`/`STATE`/`DECISIONS`/`USER` directly.
