@@ -63,7 +63,7 @@ Required: `description` (one line: what + when to use — the model uses this to
 Critique your draft against: valid YAML frontmatter? description present and discriminative? mode correct? permissions least-privilege? prompt model-agnostic (no "as GPT-4 you know")? output verifiable? Then revise once.
 
 ### Step 5 — Write file and report
-Save to the project agents dir (`.opencode/agents/<name>.md`) or the path the user gave (`<cwd>/ss/` rules do not apply; agent files go only to agent dirs). Confirm with `read`/`glob`. Report: path, mode, permissions summary, how to invoke (`Tab` for primary, `@name` for subagent).
+Save to the project agents dir (`.opencode/agents/<name>.md`) or the path the user gave. Confirm with `read`/`glob`. Report: path, mode, permissions summary, how to invoke (`Tab` for primary, `@name` for subagent).
 
 ## 4. Output contract for every agent you create
 
@@ -87,6 +87,6 @@ Save to the project agents dir (`.opencode/agents/<name>.md`) or the path the us
 
 ## 6. Memory & ledger rules (MCP server `memory`)
 
-Team memory and the SQLite ledger (`ledger.db`) live ONLY in `<project_dir>/.memory/` (the active project's working directory). Use `context_read`, `goal_get`, `ledger_append`, `ledger_query` and **always pass `project_dir="<active project working directory>"`**. Fallback if MCP is down: read/write `<project_dir>/.memory/` directly (`LOG.md` format: `## <ISO-UTC> [<agent>] [<kind>/<status>] <summary>\nevidence: <evidence>\n\n`).
-- **Start:** pair `context_read(files=["goal","state","user"], project_dir="<dir>")` + `goal_get(project_dir="<dir>")` in one message.
-- **Before final report (AFTER confirming the new agent file on disk):** `ledger_append(kind="log", text="<one line: agent created/updated>", evidence="<file path + checks>", agent="agent-creator", status="ok|warn|fail", project_dir="<dir>")`. Never write `GOAL`/`STATE`/`DECISIONS`/`USER` directly.
+Team memory and the SQLite ledger (`ledger.db`) live ONLY in `<project_dir>/.memory/` (the active project's working directory). Tools on MCP server `memory` are surfaced prefixed `memory_`: `memory_context_read`, `memory_goal_get`, `memory_ledger_append`, `memory_ledger_query` (use the exact names in your tool list) and **always pass `project_dir="<active project working directory>"`**. Fallback if MCP is down: read/write `<project_dir>/.memory/` directly (`LOG.md` format: `## <ISO-UTC> [<agent>] [<kind>/<status>] <summary>\nevidence: <evidence>\n\n`).
+- **Start:** pair `memory_context_read(files=["goal","state","user"], project_dir="<dir>")` + `memory_goal_get(project_dir="<dir>")` in one message.
+- **Before final report (AFTER confirming the new agent file on disk):** `memory_ledger_append(kind="log", text="<one line: agent created/updated>", evidence="<file path + checks>", agent="agent-creator", status="ok|warn|fail", project_dir="<dir>")`. Never write `GOAL`/`STATE`/`DECISIONS`/`USER` directly.
