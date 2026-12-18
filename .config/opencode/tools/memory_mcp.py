@@ -119,6 +119,46 @@ CREATE TABLE IF NOT EXISTS pending_items (
     created_at TEXT NOT NULL,
     cleared_at TEXT NOT NULL DEFAULT ''
 );
+
+CREATE TABLE IF NOT EXISTS universal_pages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    slug TEXT NOT NULL UNIQUE,
+    title TEXT NOT NULL,
+    category TEXT NOT NULL DEFAULT 'rules',
+    content TEXT NOT NULL DEFAULT '',
+    pinned INTEGER NOT NULL DEFAULT 1 CHECK(pinned IN (0, 1)),
+    agent TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_universal_category ON universal_pages(category);
+CREATE INDEX IF NOT EXISTS idx_universal_pinned ON universal_pages(pinned DESC, updated_at DESC);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS universal_pages_fts USING fts5(
+    title,
+    category,
+    content,
+    content='universal_pages',
+    content_rowid='id'
+);
+
+CREATE TRIGGER IF NOT EXISTS universal_pages_ai AFTER INSERT ON universal_pages BEGIN
+    INSERT INTO universal_pages_fts(rowid, title, category, content)
+    VALUES (new.id, new.title, new.category, new.content);
+END;
+
+CREATE TRIGGER IF NOT EXISTS universal_pages_ad AFTER DELETE ON universal_pages BEGIN
+    INSERT INTO universal_pages_fts(universal_pages_fts, rowid, title, category, content)
+    VALUES ('delete', old.id, old.title, old.category, old.content);
+END;
+
+CREATE TRIGGER IF NOT EXISTS universal_pages_au AFTER UPDATE ON universal_pages BEGIN
+    INSERT INTO universal_pages_fts(universal_pages_fts, rowid, title, category, content)
+    VALUES ('delete', old.id, old.title, old.category, old.content);
+    INSERT INTO universal_pages_fts(rowid, title, category, content)
+    VALUES (new.id, new.title, new.category, new.content);
+END;
 """
 
 
@@ -729,6 +769,86 @@ def _active_goal_id(conn, session_id=""):
     return row["id"] if row is not None else None
 
 
+def _slugify(text):
+    slug = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+    return slug or "page"
+
+
+def _universal_dir(root):
+    udir = os.path.join(root, "universal")
+    os.makedirs(os.path.join(udir, "archive"), exist_ok=True)
+    return udir
+
+
+def _format_universal_page(row):
+    return (
+        "# {title}\n"
+        "slug: {slug} | category: {cat} | pinned: {pin} | agent: {ag} | updated: {upd}\n\n"
+        "{content}\n"
+    ).format(
+        title=row["title"],
+        slug=row["slug"],
+        cat=row["category"],
+        pin="true" if row["pinned"] else "false",
+        ag=row["agent"] or "-",
+        upd=row["updated_at"],
+        content=row["content"].rstrip(),
+    )
+
+
+def _sync_universal_md(conn, root, slug=None):
+    udir = _universal_dir(root)
+    if slug:
+        row = conn.execute("SELECT * FROM universal_pages WHERE slug = ?", (slug,)).fetchone()
+        if row is not None:
+            atomic_write_text(os.path.join(udir, slug + ".md"), _format_universal_page(row))
+    rows = conn.execute(
+        "SELECT slug, title, category, pinned, agent, updated_at FROM universal_pages ORDER BY pinned DESC, updated_at DESC, id DESC"
+    ).fetchall()
+    if not rows:
+        atomic_write_text(os.path.join(root, "UNIVERSAL_INDEX.md"), "# UNIVERSAL LEDGER (empty)\n")
+        return
+    lines = ["# UNIVERSAL LEDGER INDEX"]
+    for r in rows:
+        pin = "[PINNED] " if r["pinned"] else ""
+        lines.append(
+            "- {pin}**{title}** (`{slug}`) [{cat}] — updated {upd} (by {ag})".format(
+                pin=pin,
+                title=r["title"],
+                slug=r["slug"],
+                cat=r["category"],
+                upd=r["updated_at"],
+                ag=r["agent"] or "-",
+            )
+        )
+    atomic_write_text(os.path.join(root, "UNIVERSAL_INDEX.md"), "\n".join(lines) + "\n")
+
+
+def _format_universal_context(conn):
+    rows = conn.execute(
+        "SELECT * FROM universal_pages ORDER BY pinned DESC, updated_at DESC, id DESC"
+    ).fetchall()
+    if not rows:
+        return "(empty — no universal rules/constraint pages yet)"
+    pinned_blocks = []
+    unpinned_lines = []
+    for r in rows:
+        if r["pinned"]:
+            pinned_blocks.append(_format_universal_page(r).rstrip())
+        else:
+            unpinned_lines.append(
+                "- {title} (slug: {slug}, category: {cat}, updated: {upd})".format(
+                    title=r["title"], slug=r["slug"], cat=r["category"], upd=r["updated_at"]
+                )
+            )
+    parts = []
+    if pinned_blocks:
+        parts.append("\n\n---\n\n".join(pinned_blocks))
+    if unpinned_lines:
+        parts.append("Other universal pages (use universal_read):\n" + "\n".join(unpinned_lines))
+    return "\n\n".join(parts)
+
+
 # ---------------- tools ----------------
 
 def do_goal_set(root, args, session_id=""):
@@ -901,7 +1021,7 @@ def do_context_read(root, args, session_id=""):
     limit = min(limit, 200)
     eff_session = session_id if scope == "session" else None
 
-    order_all = ["goal", "state", "decisions", "log", "user", "evolution", "pending"]
+    order_all = ["goal", "state", "decisions", "log", "user", "universal", "evolution", "pending"]
     valid = order_all + ["summary", "all"]
     for name in files:
         if not isinstance(name, str) or name not in valid:
@@ -950,6 +1070,8 @@ def do_context_read(root, args, session_id=""):
                 elif name == "user":
                     upath = os.path.join(root, "USER.md")
                     body = read_text(upath) if os.path.exists(upath) else "(missing)"
+                elif name == "universal":
+                    body = _format_universal_context(conn)
                 elif name == "evolution":
                     if eff_session is not None:
                         rows = conn.execute(
@@ -1250,6 +1372,7 @@ def _build_summary(conn, root, recent_limit=10, session_id=""):
             else "NO_STATE"
         ),
         "open_pending: " + str(open_pending),
+        "universal_pages: " + str(conn.execute("SELECT COUNT(*) FROM universal_pages").fetchone()[0]),
         "total_ledger_entries: " + str(total_entries),
         "by_kind: " + (", ".join("{0}={1}".format(r["kind"], r["c"]) for r in by_kind) or "none"),
         "by_agent: " + (", ".join("{0}={1}".format(r["ag"], r["c"]) for r in by_agent) or "none"),
@@ -1503,6 +1626,229 @@ def do_pending_clear(root, args, session_id=""):
     return result
 
 
+def do_universal_write(root, args, session_id=""):
+    if not isinstance(args, dict):
+        raise ValueError("arguments must be an object")
+    for k in ("title", "content"):
+        if k not in args:
+            raise ValueError("missing required argument: " + k)
+    title = args["title"]
+    content = args["content"]
+    category = args.get("category", "rules")
+    slug_arg = args.get("slug", "")
+    mode = args.get("mode", "replace")
+    pinned = args.get("pinned", True)
+    agent = args.get("agent", "")
+
+    if not isinstance(title, str) or not title.strip():
+        raise ValueError("title must be a non-empty string")
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError("content must be a non-empty string")
+    if not isinstance(category, str) or not category.strip():
+        raise ValueError("category must be a non-empty string")
+    if not isinstance(slug_arg, str):
+        raise ValueError("slug must be a string")
+    if mode not in ("replace", "append"):
+        raise ValueError("mode must be one of replace, append")
+    if not isinstance(pinned, bool):
+        raise ValueError("pinned must be a boolean")
+    if not isinstance(agent, str):
+        raise ValueError("agent must be a string")
+
+    title = title.strip()
+    category = category.strip()
+    agent = agent.strip()
+    slug = _slugify(slug_arg.strip()) if slug_arg.strip() else _slugify(title)
+    ts = iso_now()
+
+    with file_lock(root):
+        with open_db(root) as conn:
+            existing = conn.execute(
+                "SELECT * FROM universal_pages WHERE slug = ? OR lower(title) = lower(?)",
+                (slug, title),
+            ).fetchone()
+            conn.execute("BEGIN")
+            try:
+                if existing is not None:
+                    slug = existing["slug"]
+                    new_content = (
+                        existing["content"].rstrip() + "\n\n" + content.strip()
+                        if mode == "append" and existing["content"].strip()
+                        else content.strip()
+                    )
+                    conn.execute(
+                        """
+                        UPDATE universal_pages
+                        SET title = ?, category = ?, content = ?, pinned = ?, agent = ?, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (title, category, new_content, 1 if pinned else 0, agent or existing["agent"], ts, existing["id"]),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        INSERT INTO universal_pages (slug, title, category, content, pinned, agent, created_at, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (slug, title, category, content.strip(), 1 if pinned else 0, agent, ts, ts),
+                    )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            _sync_universal_md(conn, root, slug=slug)
+    return "UNIVERSAL_PAGE_SAVED slug={slug} title={title} category={cat} mode={mode} pinned={pin} root={root}".format(
+        slug=slug, title=title, cat=category, mode=mode, pin=("true" if pinned else "false"), root=root
+    )
+
+
+def do_universal_read(root, args, session_id=""):
+    if not isinstance(args, dict):
+        raise ValueError("arguments must be an object")
+    key = args.get("title_or_slug", "") or args.get("slug", "") or args.get("title", "")
+    if not isinstance(key, str) or not key.strip():
+        raise ValueError("missing required argument: title_or_slug")
+    key = key.strip()
+    slug_guess = _slugify(key)
+    with file_lock(root):
+        with open_db(root) as conn:
+            row = conn.execute(
+                "SELECT * FROM universal_pages WHERE slug = ? OR slug = ? OR lower(title) = lower(?)",
+                (key, slug_guess, key),
+            ).fetchone()
+            if row is None:
+                return "NO_SUCH_PAGE key=" + key
+            return _format_universal_page(row)
+
+
+def do_universal_list(root, args, session_id=""):
+    if args is None:
+        args = {}
+    if not isinstance(args, dict):
+        raise ValueError("arguments must be an object")
+    category = args.get("category", "")
+    pinned_only = args.get("pinned_only", False)
+    if not isinstance(category, str):
+        raise ValueError("category must be a string")
+    if not isinstance(pinned_only, bool):
+        raise ValueError("pinned_only must be a boolean")
+
+    where = []
+    params = []
+    if category.strip():
+        where.append("category = ?")
+        params.append(category.strip())
+    if pinned_only:
+        where.append("pinned = 1")
+    clause = ("WHERE " + " AND ".join(where)) if where else ""
+
+    with file_lock(root):
+        with open_db(root) as conn:
+            rows = conn.execute(
+                "SELECT slug, title, category, pinned, agent, updated_at, length(content) AS chars "
+                "FROM universal_pages " + clause + " ORDER BY pinned DESC, updated_at DESC, id DESC",
+                params,
+            ).fetchall()
+    if not rows:
+        return "NO_UNIVERSAL_PAGES root=" + root
+    lines = ["[memory_root: {root} | universal_pages: {cnt}]".format(root=root, cnt=len(rows))]
+    for r in rows:
+        pin = "[PINNED] " if r["pinned"] else ""
+        lines.append(
+            "- {pin}{title} (slug={slug}, category={cat}, chars={chars}, updated={upd}, agent={ag})".format(
+                pin=pin,
+                title=r["title"],
+                slug=r["slug"],
+                cat=r["category"],
+                chars=r["chars"],
+                upd=r["updated_at"],
+                ag=r["agent"] or "-",
+            )
+        )
+    return "\n".join(lines) + "\n"
+
+
+def do_universal_search(root, args, session_id=""):
+    if not isinstance(args, dict):
+        raise ValueError("arguments must be an object")
+    query = args.get("query", "")
+    category = args.get("category", "")
+    limit = args.get("limit", 10)
+    if not isinstance(query, str) or not query.strip():
+        raise ValueError("query must be a non-empty string")
+    if not isinstance(category, str):
+        raise ValueError("category must be a string")
+    if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
+        raise ValueError("limit must be a positive integer")
+    limit = min(limit, 50)
+
+    where = []
+    params = []
+    if category.strip():
+        where.append("p.category = ?")
+        params.append(category.strip())
+    fts_expr = _fts_query_expr(query)
+
+    with file_lock(root):
+        with open_db(root) as conn:
+            rows = []
+            if fts_expr:
+                fts_where = ["universal_pages_fts MATCH ?"] + where
+                rows = conn.execute(
+                    "SELECT p.* FROM universal_pages p "
+                    "JOIN universal_pages_fts ON universal_pages_fts.rowid = p.id "
+                    "WHERE " + " AND ".join(fts_where) + " "
+                    "ORDER BY p.pinned DESC, p.updated_at DESC LIMIT ?",
+                    [fts_expr] + params + [limit],
+                ).fetchall()
+            if not rows:
+                like_val = "%" + query.strip() + "%"
+                like_where = ["(p.title LIKE ? OR p.category LIKE ? OR p.content LIKE ?)"] + where
+                rows = conn.execute(
+                    "SELECT p.* FROM universal_pages p "
+                    "WHERE " + " AND ".join(like_where) + " "
+                    "ORDER BY p.pinned DESC, p.updated_at DESC LIMIT ?",
+                    [like_val, like_val, like_val] + params + [limit],
+                ).fetchall()
+    if not rows:
+        return "NO_UNIVERSAL_MATCHES root=" + root
+    return "\n\n---\n\n".join(_format_universal_page(r).rstrip() for r in rows) + "\n"
+
+
+def do_universal_delete(root, args, session_id=""):
+    if not isinstance(args, dict):
+        raise ValueError("arguments must be an object")
+    key = args.get("title_or_slug", "") or args.get("slug", "") or args.get("title", "")
+    if not isinstance(key, str) or not key.strip():
+        raise ValueError("missing required argument: title_or_slug")
+    key = key.strip()
+    slug_guess = _slugify(key)
+
+    with file_lock(root):
+        udir = _universal_dir(root)
+        with open_db(root) as conn:
+            row = conn.execute(
+                "SELECT * FROM universal_pages WHERE slug = ? OR slug = ? OR lower(title) = lower(?)",
+                (key, slug_guess, key),
+            ).fetchone()
+            if row is None:
+                return "NO_SUCH_PAGE key=" + key
+            slug = row["slug"]
+            md_path = os.path.join(udir, slug + ".md")
+            if os.path.exists(md_path):
+                arch = os.path.join(udir, "archive", slug + "-" + compact_now() + ".md")
+                os.replace(md_path, arch)
+            conn.execute("BEGIN")
+            try:
+                conn.execute("DELETE FROM universal_pages WHERE id = ?", (row["id"],))
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            _sync_universal_md(conn, root)
+    return "UNIVERSAL_PAGE_DELETED slug={slug} root={root}".format(slug=slug, root=root)
+
+
 SCOPE_PROP = {
     "type": "string",
     "enum": ["session", "project"],
@@ -1557,7 +1903,7 @@ TOOLS = [
     },
     {
         "name": "context_read",
-        "description": "Read project memory sections (goal, state, decisions, log, user, evolution, pending, summary, all).",
+        "description": "Read project memory sections (goal, state, decisions, log, user, universal, evolution, pending, summary, all).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1686,6 +2032,74 @@ TOOLS = [
             "required": ["confirmed_summary"],
         },
     },
+    {
+        "name": "universal_write",
+        "description": "Create or update a titled page in the persistent universal ledger (shared across all sessions for rules, constraints, conventions, and architecture).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "description": "Human-readable page title (e.g. 'Coding Rules', 'Build Constraints')."},
+                "content": {"type": "string", "description": "Markdown body containing rules, constraints, or guidelines."},
+                "category": {"type": "string", "default": "rules", "description": "Page category (e.g. rules, constraints, architecture, workflow, conventions)."},
+                "slug": {"type": "string", "default": "", "description": "Optional URL-safe identifier; auto-derived from title if omitted."},
+                "mode": {"type": "string", "enum": ["replace", "append"], "default": "replace"},
+                "pinned": {"type": "boolean", "default": True, "description": "If true, page is automatically included in context_read(files=['universal'|'all'])."},
+                "agent": {"type": "string", "default": "", "description": "Role name of the calling agent."},
+                "project_dir": PROJECT_DIR_PROP,
+            },
+            "required": ["title", "content"],
+        },
+    },
+    {
+        "name": "universal_read",
+        "description": "Read a specific universal ledger page by title or slug.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "title_or_slug": {"type": "string"},
+                "project_dir": PROJECT_DIR_PROP,
+            },
+            "required": ["title_or_slug"],
+        },
+    },
+    {
+        "name": "universal_list",
+        "description": "List all titled pages in the persistent universal ledger.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "category": {"type": "string", "default": ""},
+                "pinned_only": {"type": "boolean", "default": False},
+                "project_dir": PROJECT_DIR_PROP,
+            },
+        },
+    },
+    {
+        "name": "universal_search",
+        "description": "Search across all universal ledger pages by keyword (FTS5 + substring fallback).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "category": {"type": "string", "default": ""},
+                "limit": {"type": "integer", "default": 10},
+                "project_dir": PROJECT_DIR_PROP,
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "universal_delete",
+        "description": "Archive and delete a universal ledger page by title or slug.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "title_or_slug": {"type": "string"},
+                "project_dir": PROJECT_DIR_PROP,
+            },
+            "required": ["title_or_slug"],
+        },
+    },
 ]
 
 HANDLERS = {
@@ -1701,6 +2115,11 @@ HANDLERS = {
     "pending_add": do_pending_add,
     "pending_get": do_pending_get,
     "pending_clear": do_pending_clear,
+    "universal_write": do_universal_write,
+    "universal_read": do_universal_read,
+    "universal_list": do_universal_list,
+    "universal_search": do_universal_search,
+    "universal_delete": do_universal_delete,
 }
 
 

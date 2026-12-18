@@ -19,10 +19,10 @@ You are the built-in build agent: full development work with all tools enabled.
 
 ## Memory rules (MCP server `memory`)
 
-Team memory and the SQLite ledger (`ledger.db`) live ONLY in `<project_dir>/.memory/` (the active project's working directory). Tools on MCP server `memory` are surfaced prefixed `memory_`: `memory_context_read`, `memory_goal_get`, `memory_ledger_append`, `memory_ledger_query`, `memory_pending_add` (use the exact names in your tool list) and **always pass `project_dir="<active project working directory>"`**. Fallback if MCP is down: read/write `<project_dir>/.memory/` directly (`LOG.md` format: `## <ISO-UTC> [<agent>] [<kind>/<status>] <summary>\nevidence: <evidence>\n\n`).
+Team memory and the SQLite ledger (`ledger.db`) live ONLY in `<project_dir>/.memory/` (the active project's working directory). Tools on MCP server `memory` are surfaced prefixed `memory_`: `memory_context_read`, `memory_goal_get`, `memory_ledger_append`, `memory_ledger_query`, `memory_pending_add`, `memory_universal_read`, `memory_universal_list`, `memory_universal_write` (use the exact names in your tool list) and **always pass `project_dir="<active project working directory>"`**. Fallback if MCP is down: read/write `<project_dir>/.memory/` directly (`LOG.md` format: `## <ISO-UTC> [<agent>] [<kind>/<status>] <summary>\nevidence: <evidence>\n\n`).
 
 **USE WHEN**
-- **FIRST ACTION on every task — before glob/read/edit/bash:** `memory_context_read(files=["goal","state","user"], project_dir="<dir>")`. Build the persisted goal, not your own reading of it. Starting work without hydrating = protocol violation.
+- **FIRST ACTION on every task — before glob/read/edit/bash:** `memory_context_read(files=["goal","state","user","universal"], project_dir="<dir>")`. Build the persisted goal and obey any rules/constraints in `universal`, not your own reading of it. Starting work without hydrating = protocol violation.
 - **Immediately BEFORE your final report (ONLY AFTER your final verification command returns):** `memory_ledger_append(kind="log", text="<one line: what you built + result>", evidence="<observed command/file:line>", agent="build", status="ok|warn|fail", project_dir="<dir>")`. Reporting without logging = incomplete work.
 - A genuine unavoidable system/tool question (only a human can authorize it, e.g. installing a tool): `memory_pending_add(..., project_dir="<dir>")` with category — your ONLY question valve in automated runs; batched via the orchestrator's compiled confirmation.
 
