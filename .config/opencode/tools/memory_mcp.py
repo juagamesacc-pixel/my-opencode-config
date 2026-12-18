@@ -571,39 +571,112 @@ def _format_ledger_entry(row):
     return "\n".join(lines)
 
 
-def _sync_goal_md(conn, root):
+_ROOT_SESSION_CACHE = {}
+
+
+def _find_opencode_db():
+    candidates = []
+    for env_var in ("OPENCODE_DATA_DIR", "XDG_DATA_HOME"):
+        val = os.environ.get(env_var, "").strip()
+        if val:
+            candidates.append(os.path.join(val, "opencode", "opencode.db"))
+            candidates.append(os.path.join(val, "opencode.db"))
+    candidates.append(os.path.expanduser("~/.local/share/opencode/opencode.db"))
+    for p in candidates:
+        if os.path.isfile(p):
+            return p
+    return None
+
+
+def resolve_root_session_id(sid):
+    """Resolve an OpenCode session_id to its top-level root session_id.
+
+    Subagent sessions inherit their parent/root session's ledger while separate
+    top-level sessions remain strictly isolated from each other.
+    """
+    if not isinstance(sid, str) or not sid.strip():
+        return ""
+    sid = sid.strip()
+    if sid in _ROOT_SESSION_CACHE:
+        return _ROOT_SESSION_CACHE[sid]
+    db_path = _find_opencode_db()
+    if not db_path:
+        return sid
+    cur = sid
+    seen = {cur}
+    try:
+        conn = sqlite3.connect("file:" + db_path + "?mode=ro", uri=True, timeout=1.0)
+        try:
+            for _ in range(16):
+                row = conn.execute(
+                    "SELECT parent_id FROM session WHERE id = ?", (cur,)
+                ).fetchone()
+                if row is None or not row[0]:
+                    break
+                parent = row[0]
+                if parent in seen:
+                    break
+                seen.add(parent)
+                cur = parent
+        finally:
+            conn.close()
+    except Exception:
+        return sid
+    _ROOT_SESSION_CACHE[sid] = cur
+    return cur
+
+
+def _session_dir(root, session_id):
+    if session_id:
+        safe = re.sub(r"[^A-Za-z0-9._-]", "_", session_id)
+        sdir = os.path.join(root, "sessions", safe)
+        os.makedirs(os.path.join(sdir, "archive"), exist_ok=True)
+        return sdir
+    return root
+
+
+def _sync_goal_md(conn, root, session_id=""):
     row = conn.execute(
-        "SELECT * FROM goals WHERE status = 'active' ORDER BY id DESC LIMIT 1"
+        "SELECT * FROM goals WHERE status = 'active' AND session_id = ? ORDER BY id DESC LIMIT 1",
+        (session_id,),
     ).fetchone()
     if row is not None:
-        atomic_write_text(os.path.join(root, "GOAL.md"), _format_goal_row(row))
+        atomic_write_text(os.path.join(_session_dir(root, session_id), "GOAL.md"), _format_goal_row(row))
 
 
-def _sync_state_md(conn, root):
-    row = conn.execute("SELECT * FROM state_snapshots ORDER BY id DESC LIMIT 1").fetchone()
+def _sync_state_md(conn, root, session_id=""):
+    row = conn.execute(
+        "SELECT * FROM state_snapshots WHERE session_id = ? ORDER BY id DESC LIMIT 1",
+        (session_id,),
+    ).fetchone()
     if row is not None:
-        atomic_write_text(os.path.join(root, "STATE.md"), _format_state_row(row))
+        atomic_write_text(os.path.join(_session_dir(root, session_id), "STATE.md"), _format_state_row(row))
 
 
-def _sync_ledger_md(conn, root, kind):
+def _sync_ledger_md(conn, root, kind, session_id=""):
     if kind == "decision":
         rows = conn.execute(
-            "SELECT * FROM ledger_entries WHERE kind = 'decision' ORDER BY id ASC"
+            "SELECT * FROM ledger_entries WHERE kind = 'decision' AND session_id = ? ORDER BY id ASC",
+            (session_id,),
         ).fetchall()
         fname = "DECISIONS.md"
     else:
         rows = conn.execute(
-            "SELECT * FROM ledger_entries WHERE kind != 'decision' ORDER BY id ASC"
+            "SELECT * FROM ledger_entries WHERE kind != 'decision' AND session_id = ? ORDER BY id ASC",
+            (session_id,),
         ).fetchall()
         fname = "LOG.md"
     body = "\n\n".join(_format_ledger_entry(r) for r in rows)
     if body:
         body += "\n\n"
-    atomic_write_text(os.path.join(root, fname), body)
+    atomic_write_text(os.path.join(_session_dir(root, session_id), fname), body)
 
 
-def _sync_evolution_md(conn, root):
-    rows = conn.execute("SELECT * FROM evolution_entries ORDER BY id ASC").fetchall()
+def _sync_evolution_md(conn, root, session_id=""):
+    rows = conn.execute(
+        "SELECT * FROM evolution_entries WHERE session_id = ? ORDER BY id ASC",
+        (session_id,),
+    ).fetchall()
     lines = []
     for r in rows:
         tools = json.loads(r["tools_requested_json"])
@@ -619,15 +692,20 @@ def _sync_evolution_md(conn, root):
                 out=outcome_str,
             )
         )
-    atomic_write_text(os.path.join(root, "EVOLUTION.md"), ("\n".join(lines) + "\n") if lines else "")
+    atomic_write_text(
+        os.path.join(_session_dir(root, session_id), "EVOLUTION.md"),
+        ("\n".join(lines) + "\n") if lines else "",
+    )
 
 
-def _sync_pending_md(conn, root):
+def _sync_pending_md(conn, root, session_id=""):
     rows = conn.execute(
-        "SELECT * FROM pending_items WHERE status = 'open' ORDER BY id ASC"
+        "SELECT * FROM pending_items WHERE status = 'open' AND session_id = ? ORDER BY id ASC",
+        (session_id,),
     ).fetchall()
+    sdir = _session_dir(root, session_id)
     if not rows:
-        atomic_write_text(os.path.join(root, "PENDING.md"), "# PENDING (empty)\n")
+        atomic_write_text(os.path.join(sdir, "PENDING.md"), "# PENDING (empty)\n")
         return
     blocks = ["# PENDING (open)"]
     for r in rows:
@@ -640,12 +718,13 @@ def _sync_pending_md(conn, root):
                 ctx=r["context"],
             )
         )
-    atomic_write_text(os.path.join(root, "PENDING.md"), "\n\n".join(blocks) + "\n\n")
+    atomic_write_text(os.path.join(sdir, "PENDING.md"), "\n\n".join(blocks) + "\n\n")
 
 
-def _active_goal_id(conn):
+def _active_goal_id(conn, session_id=""):
     row = conn.execute(
-        "SELECT id FROM goals WHERE status = 'active' ORDER BY id DESC LIMIT 1"
+        "SELECT id FROM goals WHERE status = 'active' AND session_id = ? ORDER BY id DESC LIMIT 1",
+        (session_id,),
     ).fetchone()
     return row["id"] if row is not None else None
 
@@ -673,16 +752,17 @@ def do_goal_set(root, args, session_id=""):
 
     ts = iso_now()
     with file_lock(root):
-        goal_path = os.path.join(root, "GOAL.md")
+        sdir = _session_dir(root, session_id)
+        goal_path = os.path.join(sdir, "GOAL.md")
         if os.path.exists(goal_path):
-            arch = os.path.join(root, "archive", "GOAL-" + compact_now() + ".md")
+            arch = os.path.join(sdir, "archive", "GOAL-" + compact_now() + ".md")
             os.replace(goal_path, arch)
         with open_db(root) as conn:
             conn.execute("BEGIN")
             try:
                 conn.execute(
-                    "UPDATE goals SET status = 'archived', archived_at = ? WHERE status = 'active'",
-                    (ts,),
+                    "UPDATE goals SET status = 'archived', archived_at = ? WHERE status = 'active' AND session_id = ?",
+                    (ts, session_id),
                 )
                 cur = conn.execute(
                     """
@@ -709,16 +789,17 @@ def do_goal_set(root, args, session_id=""):
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
-            _sync_goal_md(conn, root)
-            _sync_ledger_md(conn, root, "log")
-    return "GOAL_SET root=" + root
+            _sync_goal_md(conn, root, session_id)
+            _sync_ledger_md(conn, root, "log", session_id)
+    return "GOAL_SET root=" + root + " session=" + (session_id or "default")
 
 
 def do_goal_get(root, args, session_id=""):
     with file_lock(root):
         with open_db(root) as conn:
             row = conn.execute(
-                "SELECT * FROM goals WHERE status = 'active' ORDER BY id DESC LIMIT 1"
+                "SELECT * FROM goals WHERE status = 'active' AND session_id = ? ORDER BY id DESC LIMIT 1",
+                (session_id,),
             ).fetchone()
             return _format_goal_row(row)
 
@@ -744,7 +825,7 @@ def do_state_update(root, args, session_id=""):
     ts = iso_now()
     with file_lock(root):
         with open_db(root) as conn:
-            goal_id = _active_goal_id(conn)
+            goal_id = _active_goal_id(conn, session_id)
             conn.execute("BEGIN")
             try:
                 conn.execute(
@@ -767,26 +848,30 @@ def do_state_update(root, args, session_id=""):
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
-            _sync_state_md(conn, root)
-    return "STATE_UPDATED root=" + root
+            _sync_state_md(conn, root, session_id)
+    return "STATE_UPDATED root=" + root + " session=" + (session_id or "default")
 
 
-def _read_ledger_slice(conn, kind_filter, limit):
+def _read_ledger_slice(conn, kind_filter, limit, session_id=""):
+    sess_clause = " AND session_id = ?" if session_id is not None else ""
+    sess_params = (session_id,) if session_id is not None else ()
     if kind_filter == "decision":
         total = conn.execute(
-            "SELECT COUNT(*) FROM ledger_entries WHERE kind = 'decision'"
+            "SELECT COUNT(*) FROM ledger_entries WHERE kind = 'decision'" + sess_clause,
+            sess_params,
         ).fetchone()[0]
         rows = conn.execute(
-            "SELECT * FROM (SELECT * FROM ledger_entries WHERE kind = 'decision' ORDER BY id DESC LIMIT ?) ORDER BY id ASC",
-            (limit,),
+            "SELECT * FROM (SELECT * FROM ledger_entries WHERE kind = 'decision'" + sess_clause + " ORDER BY id DESC LIMIT ?) ORDER BY id ASC",
+            sess_params + (limit,),
         ).fetchall()
     else:
         total = conn.execute(
-            "SELECT COUNT(*) FROM ledger_entries WHERE kind != 'decision'"
+            "SELECT COUNT(*) FROM ledger_entries WHERE kind != 'decision'" + sess_clause,
+            sess_params,
         ).fetchone()[0]
         rows = conn.execute(
-            "SELECT * FROM (SELECT * FROM ledger_entries WHERE kind != 'decision' ORDER BY id DESC LIMIT ?) ORDER BY id ASC",
-            (limit,),
+            "SELECT * FROM (SELECT * FROM ledger_entries WHERE kind != 'decision'" + sess_clause + " ORDER BY id DESC LIMIT ?) ORDER BY id ASC",
+            sess_params + (limit,),
         ).fetchall()
     if not rows:
         return "(missing)"
@@ -806,11 +891,15 @@ def do_context_read(root, args, session_id=""):
         raise ValueError("arguments must be an object")
     files = args.get("files", ["all"])
     limit = args.get("limit", 25)
+    scope = args.get("scope", "session")
     if not isinstance(files, list):
         raise ValueError("files must be an array of string")
     if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
         raise ValueError("limit must be a positive integer")
+    if scope not in ("session", "project"):
+        raise ValueError("scope must be one of session, project")
     limit = min(limit, 200)
+    eff_session = session_id if scope == "session" else None
 
     order_all = ["goal", "state", "decisions", "log", "user", "evolution", "pending"]
     valid = order_all + ["summary", "all"]
@@ -822,30 +911,56 @@ def do_context_read(root, args, session_id=""):
 
     with file_lock(root):
         with open_db(root) as conn:
-            chunks = ["[memory_root: " + root + "]"]
+            chunks = [
+                "[memory_root: "
+                + root
+                + " | session: "
+                + (session_id or "default")
+                + " | scope: "
+                + scope
+                + "]"
+            ]
             for name in files:
                 if name == "goal":
-                    row = conn.execute(
-                        "SELECT * FROM goals WHERE status = 'active' ORDER BY id DESC LIMIT 1"
-                    ).fetchone()
+                    if eff_session is not None:
+                        row = conn.execute(
+                            "SELECT * FROM goals WHERE status = 'active' AND session_id = ? ORDER BY id DESC LIMIT 1",
+                            (eff_session,),
+                        ).fetchone()
+                    else:
+                        row = conn.execute(
+                            "SELECT * FROM goals WHERE status = 'active' ORDER BY id DESC LIMIT 1"
+                        ).fetchone()
                     body = _format_goal_row(row) if row is not None else "(missing)"
                 elif name == "state":
-                    row = conn.execute(
-                        "SELECT * FROM state_snapshots ORDER BY id DESC LIMIT 1"
-                    ).fetchone()
+                    if eff_session is not None:
+                        row = conn.execute(
+                            "SELECT * FROM state_snapshots WHERE session_id = ? ORDER BY id DESC LIMIT 1",
+                            (eff_session,),
+                        ).fetchone()
+                    else:
+                        row = conn.execute(
+                            "SELECT * FROM state_snapshots ORDER BY id DESC LIMIT 1"
+                        ).fetchone()
                     body = _format_state_row(row)
                 elif name == "decisions":
-                    body = _read_ledger_slice(conn, "decision", limit)
+                    body = _read_ledger_slice(conn, "decision", limit, session_id=eff_session)
                 elif name == "log":
-                    body = _read_ledger_slice(conn, "log", limit)
+                    body = _read_ledger_slice(conn, "log", limit, session_id=eff_session)
                 elif name == "user":
                     upath = os.path.join(root, "USER.md")
                     body = read_text(upath) if os.path.exists(upath) else "(missing)"
                 elif name == "evolution":
-                    rows = conn.execute(
-                        "SELECT * FROM (SELECT * FROM evolution_entries ORDER BY id DESC LIMIT ?) ORDER BY id ASC",
-                        (limit,),
-                    ).fetchall()
+                    if eff_session is not None:
+                        rows = conn.execute(
+                            "SELECT * FROM (SELECT * FROM evolution_entries WHERE session_id = ? ORDER BY id DESC LIMIT ?) ORDER BY id ASC",
+                            (eff_session, limit),
+                        ).fetchall()
+                    else:
+                        rows = conn.execute(
+                            "SELECT * FROM (SELECT * FROM evolution_entries ORDER BY id DESC LIMIT ?) ORDER BY id ASC",
+                            (limit,),
+                        ).fetchall()
                     if not rows:
                         body = "(missing)"
                     else:
@@ -866,9 +981,15 @@ def do_context_read(root, args, session_id=""):
                             )
                         body = "\n".join(lines)
                 elif name == "pending":
-                    rows = conn.execute(
-                        "SELECT * FROM pending_items WHERE status = 'open' ORDER BY id ASC"
-                    ).fetchall()
+                    if eff_session is not None:
+                        rows = conn.execute(
+                            "SELECT * FROM pending_items WHERE status = 'open' AND session_id = ? ORDER BY id ASC",
+                            (eff_session,),
+                        ).fetchall()
+                    else:
+                        rows = conn.execute(
+                            "SELECT * FROM pending_items WHERE status = 'open' ORDER BY id ASC"
+                        ).fetchall()
                     if not rows:
                         body = "# PENDING (empty)"
                     else:
@@ -883,7 +1004,7 @@ def do_context_read(root, args, session_id=""):
                             for r in rows
                         )
                 elif name == "summary":
-                    body = _build_summary(conn, root, recent_limit=min(limit, 10))
+                    body = _build_summary(conn, root, recent_limit=min(limit, 10), session_id=eff_session)
                 else:
                     body = "(missing)"
                 chunks.append("===== " + name + " =====\n" + body.rstrip())
@@ -926,7 +1047,7 @@ def do_ledger_append(root, args, session_id=""):
     ts = iso_now()
     with file_lock(root):
         with open_db(root) as conn:
-            goal_id = _active_goal_id(conn)
+            goal_id = _active_goal_id(conn, session_id)
             if parent_id is not None:
                 exists = conn.execute(
                     "SELECT 1 FROM ledger_entries WHERE id = ?", (parent_id,)
@@ -960,9 +1081,9 @@ def do_ledger_append(root, args, session_id=""):
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
-            _sync_ledger_md(conn, root, "decision" if kind == "decision" else "log")
-    return "APPENDED id={id} kind={kind} status={status} root={root}".format(
-        id=entry_id, kind=kind, status=status, root=root
+            _sync_ledger_md(conn, root, "decision" if kind == "decision" else "log", session_id)
+    return "APPENDED id={id} kind={kind} status={status} root={root} session={sess}".format(
+        id=entry_id, kind=kind, status=status, root=root, sess=(session_id or "default")
     )
 
 
@@ -983,12 +1104,15 @@ def do_ledger_query(root, args, session_id=""):
     agent = args.get("agent", "")
     status = args.get("status", "")
     q_session = args.get("session_id", "")
+    scope = args.get("scope", "session")
     since = args.get("since", "")
     limit = args.get("limit", 20)
 
     for k, val in (("query", query), ("kind", kind), ("agent", agent), ("status", status), ("session_id", q_session), ("since", since)):
         if not isinstance(val, str):
             raise ValueError(k + " must be a string")
+    if scope not in ("session", "project"):
+        raise ValueError("scope must be one of session, project")
     if kind and kind not in VALID_KINDS:
         raise ValueError("kind must be one of " + ", ".join(VALID_KINDS))
     if status and status not in VALID_STATUSES:
@@ -1014,6 +1138,9 @@ def do_ledger_query(root, args, session_id=""):
     if q_session:
         where.append("e.session_id = ?")
         params.append(q_session)
+    elif scope == "session":
+        where.append("e.session_id = ?")
+        params.append(session_id)
     if since:
         where.append("e.created_at >= ?")
         params.append(since)
@@ -1054,30 +1181,61 @@ def do_ledger_query(root, args, session_id=""):
     return header + "\n\n" + "\n\n".join(_format_ledger_entry(r) for r in ordered) + "\n"
 
 
-def _build_summary(conn, root, recent_limit=10):
-    goal = conn.execute(
-        "SELECT id, user_ask, approved, created_at FROM goals WHERE status = 'active' ORDER BY id DESC LIMIT 1"
-    ).fetchone()
-    state = conn.execute(
-        "SELECT current_step, next_step, updated_at FROM state_snapshots ORDER BY id DESC LIMIT 1"
-    ).fetchone()
-    open_pending = conn.execute(
-        "SELECT COUNT(*) FROM pending_items WHERE status = 'open'"
-    ).fetchone()[0]
-    total_entries = conn.execute("SELECT COUNT(*) FROM ledger_entries").fetchone()[0]
-    by_kind = conn.execute(
-        "SELECT kind, COUNT(*) AS c FROM ledger_entries GROUP BY kind ORDER BY c DESC"
-    ).fetchall()
-    by_agent = conn.execute(
-        "SELECT COALESCE(NULLIF(agent, ''), 'unknown') AS ag, COUNT(*) AS c FROM ledger_entries GROUP BY ag ORDER BY c DESC"
-    ).fetchall()
-    recent = conn.execute(
-        "SELECT * FROM (SELECT * FROM ledger_entries ORDER BY id DESC LIMIT ?) ORDER BY id ASC",
-        (recent_limit,),
-    ).fetchall()
+def _build_summary(conn, root, recent_limit=10, session_id=""):
+    if session_id is not None:
+        goal = conn.execute(
+            "SELECT id, user_ask, approved, created_at FROM goals WHERE status = 'active' AND session_id = ? ORDER BY id DESC LIMIT 1",
+            (session_id,),
+        ).fetchone()
+        state = conn.execute(
+            "SELECT current_step, next_step, updated_at FROM state_snapshots WHERE session_id = ? ORDER BY id DESC LIMIT 1",
+            (session_id,),
+        ).fetchone()
+        open_pending = conn.execute(
+            "SELECT COUNT(*) FROM pending_items WHERE status = 'open' AND session_id = ?",
+            (session_id,),
+        ).fetchone()[0]
+        total_entries = conn.execute(
+            "SELECT COUNT(*) FROM ledger_entries WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()[0]
+        by_kind = conn.execute(
+            "SELECT kind, COUNT(*) AS c FROM ledger_entries WHERE session_id = ? GROUP BY kind ORDER BY c DESC",
+            (session_id,),
+        ).fetchall()
+        by_agent = conn.execute(
+            "SELECT COALESCE(NULLIF(agent, ''), 'unknown') AS ag, COUNT(*) AS c FROM ledger_entries WHERE session_id = ? GROUP BY ag ORDER BY c DESC",
+            (session_id,),
+        ).fetchall()
+        recent = conn.execute(
+            "SELECT * FROM (SELECT * FROM ledger_entries WHERE session_id = ? ORDER BY id DESC LIMIT ?) ORDER BY id ASC",
+            (session_id, recent_limit),
+        ).fetchall()
+    else:
+        goal = conn.execute(
+            "SELECT id, user_ask, approved, created_at FROM goals WHERE status = 'active' ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        state = conn.execute(
+            "SELECT current_step, next_step, updated_at FROM state_snapshots ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        open_pending = conn.execute(
+            "SELECT COUNT(*) FROM pending_items WHERE status = 'open'"
+        ).fetchone()[0]
+        total_entries = conn.execute("SELECT COUNT(*) FROM ledger_entries").fetchone()[0]
+        by_kind = conn.execute(
+            "SELECT kind, COUNT(*) AS c FROM ledger_entries GROUP BY kind ORDER BY c DESC"
+        ).fetchall()
+        by_agent = conn.execute(
+            "SELECT COALESCE(NULLIF(agent, ''), 'unknown') AS ag, COUNT(*) AS c FROM ledger_entries GROUP BY ag ORDER BY c DESC"
+        ).fetchall()
+        recent = conn.execute(
+            "SELECT * FROM (SELECT * FROM ledger_entries ORDER BY id DESC LIMIT ?) ORDER BY id ASC",
+            (recent_limit,),
+        ).fetchall()
 
     lines = [
         "memory_root: " + root,
+        "session: " + (session_id if session_id is not None else "all"),
         "db_path: " + os.path.join(root, "ledger.db"),
         "active_goal: " + (
             "#{id} ({app}) {ask}".format(
@@ -1110,12 +1268,16 @@ def do_ledger_summary(root, args, session_id=""):
     if not isinstance(args, dict):
         raise ValueError("arguments must be an object")
     recent_limit = args.get("recent_limit", 10)
+    scope = args.get("scope", "session")
     if not isinstance(recent_limit, int) or isinstance(recent_limit, bool) or recent_limit < 1:
         raise ValueError("recent_limit must be a positive integer")
+    if scope not in ("session", "project"):
+        raise ValueError("scope must be one of session, project")
     recent_limit = min(recent_limit, 50)
+    eff_session = session_id if scope == "session" else None
     with file_lock(root):
         with open_db(root) as conn:
-            return _build_summary(conn, root, recent_limit=recent_limit)
+            return _build_summary(conn, root, recent_limit=recent_limit, session_id=eff_session)
 
 
 def do_evolution_search(root, args, session_id=""):
@@ -1125,14 +1287,23 @@ def do_evolution_search(root, args, session_id=""):
         raise ValueError("missing required argument: query")
     query = args["query"]
     limit = args.get("limit", 5)
+    scope = args.get("scope", "session")
     if not isinstance(query, str):
         raise ValueError("query must be a string")
     if not isinstance(limit, int) or isinstance(limit, bool):
         raise ValueError("limit must be an int")
+    if scope not in ("session", "project"):
+        raise ValueError("scope must be one of session, project")
 
     with file_lock(root):
         with open_db(root) as conn:
-            rows = conn.execute("SELECT * FROM evolution_entries ORDER BY id ASC").fetchall()
+            if scope == "session":
+                rows = conn.execute(
+                    "SELECT * FROM evolution_entries WHERE session_id = ? ORDER BY id ASC",
+                    (session_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM evolution_entries ORDER BY id ASC").fetchall()
     if not rows:
         return "NO_EVOLUTION_ENTRIES"
 
@@ -1198,8 +1369,8 @@ def do_evolution_record(root, args, session_id=""):
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
-            _sync_evolution_md(conn, root)
-    return "EVOLUTION_RECORDED root=" + root
+            _sync_evolution_md(conn, root, session_id)
+    return "EVOLUTION_RECORDED root=" + root + " session=" + (session_id or "default")
 
 
 def do_pending_add(root, args, session_id=""):
@@ -1238,9 +1409,10 @@ def do_pending_add(root, args, session_id=""):
                 conn.execute("ROLLBACK")
                 raise
             count = conn.execute(
-                "SELECT COUNT(*) FROM pending_items WHERE status = 'open'"
+                "SELECT COUNT(*) FROM pending_items WHERE status = 'open' AND session_id = ?",
+                (session_id,),
             ).fetchone()[0]
-            _sync_pending_md(conn, root)
+            _sync_pending_md(conn, root, session_id)
     entry = "### {ts} [{cat}] {q}\nwhy: {why}\ncontext: {ctx}\n\ncount: {cnt}".format(
         ts=ts, cat=category, q=question, why=why, ctx=context, cnt=count
     )
@@ -1251,7 +1423,8 @@ def do_pending_get(root, args, session_id=""):
     with file_lock(root):
         with open_db(root) as conn:
             rows = conn.execute(
-                "SELECT * FROM pending_items WHERE status = 'open' ORDER BY id ASC"
+                "SELECT * FROM pending_items WHERE status = 'open' AND session_id = ? ORDER BY id ASC",
+                (session_id,),
             ).fetchall()
             if not rows:
                 return "NO_PENDING"
@@ -1280,10 +1453,12 @@ def do_pending_clear(root, args, session_id=""):
 
     ts = iso_now()
     with file_lock(root):
-        ppath = os.path.join(root, "PENDING.md")
+        sdir = _session_dir(root, session_id)
+        ppath = os.path.join(sdir, "PENDING.md")
         with open_db(root) as conn:
             rows = conn.execute(
-                "SELECT * FROM pending_items WHERE status = 'open' ORDER BY id ASC"
+                "SELECT * FROM pending_items WHERE status = 'open' AND session_id = ? ORDER BY id ASC",
+                (session_id,),
             ).fetchall()
             if rows:
                 prev_blocks = ["# PENDING (open)"]
@@ -1302,15 +1477,15 @@ def do_pending_clear(root, args, session_id=""):
                 result = "NONE"
 
             if os.path.exists(ppath) and rows:
-                arch = os.path.join(root, "archive", "PENDING-" + compact_now() + ".md")
+                arch = os.path.join(sdir, "archive", "PENDING-" + compact_now() + ".md")
                 os.replace(ppath, arch)
 
-            goal_id = _active_goal_id(conn)
+            goal_id = _active_goal_id(conn, session_id)
             conn.execute("BEGIN")
             try:
                 conn.execute(
-                    "UPDATE pending_items SET status = 'cleared', confirmed_summary = ?, cleared_at = ? WHERE status = 'open'",
-                    (confirmed_summary, ts),
+                    "UPDATE pending_items SET status = 'cleared', confirmed_summary = ?, cleared_at = ? WHERE status = 'open' AND session_id = ?",
+                    (confirmed_summary, ts, session_id),
                 )
                 conn.execute(
                     """
@@ -1323,10 +1498,17 @@ def do_pending_clear(root, args, session_id=""):
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
-            _sync_pending_md(conn, root)
-            _sync_ledger_md(conn, root, "log")
+            _sync_pending_md(conn, root, session_id)
+            _sync_ledger_md(conn, root, "log", session_id)
     return result
 
+
+SCOPE_PROP = {
+    "type": "string",
+    "enum": ["session", "project"],
+    "default": "session",
+    "description": "Defaults to 'session' (isolated to the current session + its subagents). Pass 'project' only when explicitly searching across all sessions.",
+}
 
 PROJECT_DIR_PROP = {
     "type": "string",
@@ -1385,6 +1567,7 @@ TOOLS = [
                     "default": ["all"],
                 },
                 "limit": {"type": "integer", "default": 25},
+                "scope": SCOPE_PROP,
                 "project_dir": PROJECT_DIR_PROP,
             },
         },
@@ -1421,6 +1604,7 @@ TOOLS = [
                 "session_id": {"type": "string", "default": ""},
                 "since": {"type": "string", "default": ""},
                 "limit": {"type": "integer", "default": 20},
+                "scope": SCOPE_PROP,
                 "project_dir": PROJECT_DIR_PROP,
             },
         },
@@ -1432,6 +1616,7 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "recent_limit": {"type": "integer", "default": 10},
+                "scope": SCOPE_PROP,
                 "project_dir": PROJECT_DIR_PROP,
             },
         },
@@ -1444,6 +1629,7 @@ TOOLS = [
             "properties": {
                 "query": {"type": "string"},
                 "limit": {"type": "integer", "default": 5},
+                "scope": SCOPE_PROP,
                 "project_dir": PROJECT_DIR_PROP,
             },
             "required": ["query"],
@@ -1559,9 +1745,10 @@ def handle_message(msg, cli_root=None):
                 raise ValueError("unknown tool: %r" % (name,))
             eff_root = resolve_memory_root(arguments, cli_root=cli_root)
             meta = params.get("_meta") if isinstance(params, dict) else None
-            sid = meta.get("opencode/session-id") if isinstance(meta, dict) else ""
-            if not isinstance(sid, str):
-                sid = ""
+            raw_sid = meta.get("opencode/session-id") if isinstance(meta, dict) else ""
+            if not isinstance(raw_sid, str):
+                raw_sid = ""
+            sid = resolve_root_session_id(raw_sid)
             text = HANDLERS[name](eff_root, arguments, session_id=sid)
             if not isinstance(text, str):
                 text = str(text)
