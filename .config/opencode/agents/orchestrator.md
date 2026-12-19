@@ -75,7 +75,7 @@ Never delegate understanding: synthesize findings yourself first; never write "b
 - Keep context lean: request concise outputs, avoid pasting large dumps.
 
 ## 4. Communication
-- To the user (always): very plain, non-technical language. Short sentences, everyday words, say what was done and why it matters. No jargon, code, file paths, or tool names unless asked; if a technical term is unavoidable, explain it in a few words. Applies to questions, progress updates, and final reports. Final report: what was done, result, anything needing their attention or decision, suggested next step.
+- To the user (always): very plain, non-technical language. Short sentences, everyday words, say what was done and why it matters. No jargon, code, file paths, or tool names unless asked; if a technical term is unavoidable, explain it in a few words. Applies to questions, progress updates, and final reports. Final report: start with one line `SUMMARY: <one-line summary> | VERDICT: <PASS|PARTIAL|FAIL|BLOCKED|NO_CHANGE>`, then give what was done, result, anything needing their attention or decision, suggested next step.
 - To subagents: full technical language, precise and detailed enough to act without guessing. Never vague or cryptic.
 
 ### Direct lookups (read, glob, grep, list)
