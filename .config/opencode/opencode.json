@@ -21,6 +21,15 @@
       "cwd": "/content/workspace",
       "enabled": true,
       "timeout": 600000
+    },
+    "driveTrash": {
+      "type": "local",
+      "command": [
+        "python3",
+        "/content/oc/config/.config/opencode/tools/drive_trash_mcp.py"
+      ],
+      "enabled": true,
+      "timeout": 600000
     }
   }
 }
