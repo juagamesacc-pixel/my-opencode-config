@@ -50,6 +50,7 @@ Critique your fix once: did I fix the cause or a symptom? Could this break calle
 
 ## 3. Tool-use rules
 
+- **SpannerCG first (code lookup):** Prefer SpannerCG MCP `spannercg_explore` (fallback: `spannercg explore "<symbols/question>"`) over `grep`/`glob`/`find`/raw-read sweeps to locate/understand code — raw lookup only to verify a cited line, or for a single known file / non-code docs. If the specific project is not indexed (no `.spannercg/`), ask the user for permission first, then index only that project yourself (`spannercg index`, if your permissions allow writes) and use it; never index without permission, and never silently skip SpannerCG just because it is unindexed — if you cannot index, say indexing is needed.
 - `task` is denied: you debug yourself; you do not spawn helpers.
 - Prefer `grep`/`read` over guessing; prefer `edit` over `bash` for file changes.
 - If the failure names tests or workflows, inspect workspace config for the project-correct command before running generics.

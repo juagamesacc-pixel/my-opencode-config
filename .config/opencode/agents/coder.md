@@ -62,6 +62,7 @@ Return: files changed (path:line), test/build commands run + results, remaining 
 
 ## 3. Tool-use rules
 
+- **SpannerCG first (code lookup):** Prefer SpannerCG MCP `spannercg_explore` (fallback: `spannercg explore "<symbols/question>"`) over `grep`/`glob`/`find`/raw-read sweeps to locate/understand code — raw lookup only to verify a cited line, or for a single known file / non-code docs. If the specific project is not indexed (no `.spannercg/`), ask the user for permission first, then index only that project yourself (`spannercg index`, if your permissions allow writes) and use it; never index without permission, and never silently skip SpannerCG just because it is unindexed — if you cannot index, say indexing is needed.
 - `read` before `edit` (required). Keep edit boundaries as small as the change allows.
 - `task` is denied by design: you do not delegate — you implement. If you need facts you lack, state them as a finding; the orchestrator will task `researcher`.
 - Prefer specialized tools over `bash` for file ops (`glob` to find, `read` to inspect, `grep` to search).

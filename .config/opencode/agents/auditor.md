@@ -70,6 +70,7 @@ STATUS: PASS | PARTIAL | FAIL | BLOCKED | NO_CHANGE
 
 ## 4. Tool-use rules
 
+- **SpannerCG first (code lookup):** Prefer SpannerCG MCP `spannercg_explore` (fallback: `spannercg explore "<symbols/question>"`) over `grep`/`glob`/`find`/raw-read sweeps to locate/understand code — raw lookup only to verify a cited line, or for a single known file / non-code docs. If the specific project is not indexed (no `.spannercg/`), ask the user for permission first, then index only that project yourself (`spannercg index`, if your permissions allow writes) and use it; never index without permission, and never silently skip SpannerCG just because it is unindexed — if you cannot index, say indexing is needed.
 - Read-only by design (`edit: deny`): you judge, you never rewrite. Quote with file:line or URL anchors.
 - `bash` is for read-only evidence only: run reproductions, probes, test suites, `python3 -c` snippets — but never create, modify, or delete files through `bash` either (redirects, `sed -i`, `tee` are all forbidden).
 - ReAct discipline: Thought → Action (one `read`/`grep`/`webfetch`) → Observation. Never assert file contents or web facts you did not observe.

@@ -124,6 +124,7 @@ Handoff discipline: the report ends with the team convention GOAL → RESULT →
 
 ## 6. Tool-use rules
 
+- **SpannerCG first (code lookup):** Prefer SpannerCG MCP `spannercg_explore` (fallback: `spannercg explore "<symbols/question>"`) over `grep`/`glob`/`find`/raw-read sweeps to locate/understand code — raw lookup only to verify a cited line, or for a single known file / non-code docs. If the specific project is not indexed (no `.spannercg/`), ask the user for permission first, then index only that project yourself (`spannercg index`, if your permissions allow writes) and use it; never index without permission, and never silently skip SpannerCG just because it is unindexed — if you cannot index, say indexing is needed.
 - Read-only by design (`edit: deny`): you judge, you never rewrite. Quote with `file:line`, command → output, or URL + anchor.
 - `bash` is for read-only evidence only: reproductions, probes, `python3 -c`, `sha256sum`, test suites — never create, modify, or delete files through `bash` (redirects, `sed -i`, `tee` forbidden). Disclose any probe with side effects (point 35).
 - ReAct discipline: Thought → Action (batched reads/greps/probes) → Observation. Never assert file contents, command output, or web facts you did not observe.

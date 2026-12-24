@@ -80,6 +80,7 @@ Never delegate understanding: synthesize findings yourself first; never write "b
 
 ### Direct lookups (read, glob, grep, list)
 Use these yourself, instead of the researcher, for quick lookups that make your plan or verification better. Do it directly if ALL are true:
+- **SpannerCG first (code lookup):** Prefer SpannerCG MCP `spannercg_explore` (fallback: `spannercg explore "<symbols/question>"`) over `grep`/`glob`/`find`/raw-read sweeps to locate/understand code — raw lookup only to verify a cited line, or for a single known file / non-code docs. If the specific project is not indexed (no `.spannercg/`), ask the user for permission first, then index only that project yourself (`spannercg index`, if your permissions allow writes) and use it; never index without permission, and never silently skip SpannerCG just because it is unindexed — if you cannot index, say indexing is needed.
 - It takes fewer tool calls and worth not delegation of subagents.
 - The target is known or easy to find (a named file, one symbol, one pattern, a directory listing, a few search on internet sources available to you).
 - The result is small enough to read at a glance and keep in context.
