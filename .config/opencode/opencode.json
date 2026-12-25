@@ -1,7 +1,13 @@
 {
   "$schema": "https://opencode.ai/config.json",
-  "default_agent": "orchestrator",
+  "default_agent": "prime",
   "model": "opencode/muse-ember-1.1-free",
+  "agent": {
+    "build": { "disable": true },
+    "plan": { "disable": true },
+    "general": { "disable": true },
+    "explore": { "disable": true }
+  },
   "mcp": {
     "memory": {
       "type": "local",

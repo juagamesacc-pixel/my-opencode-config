@@ -1,5 +1,29 @@
 #!/usr/bin/env python3
-"""Standalone stdlib-only MCP server (stdio) for per-project team memory and SQLite ledger."""
+"""Global Anchor Memory v4 — standalone stdlib-only stdio MCP server.
+
+Single global SQLite + FTS5 database. Zero per-project .memory/ folders,
+zero markdown mirror files, zero vectors, zero embeddings, zero external deps.
+
+Architecture:
+- One global DB: <OPENCODE_DATA_DIR|XDG_DATA_HOME|~/.local/share/opencode>/anchor-memory/memory.db
+  (override with --db <path> or ANCHOR_MEMORY_DB).
+- Project Registry (`projects`) -> Session Registry (`sessions` under `project_id`).
+- Strict Two-Space Separation:
+  1. Project Space (when `project` is passed): task anchor, drift guard,
+     evidence-linked verification, append-with-supersedes ledger, and
+     automatic time+capacity decay into `archived` (recallable on demand).
+  2. Universal Space (when `project` is omitted): concise, slot-limited
+     (default 12 active slots) user likes, dislikes, behavior notes, and
+     universal facts. Slots expand only with explicit `user_approved=true`.
+
+Research foundations:
+- Immutable Spec Anchor & Drift Guard (Progress Drift, ACL 2026; Goal Drift, 2025)
+- Evidence-Linked Progress Ledger (no unverified completion claims)
+- Append-with-Supersedes Delta Ledger (ACE, arXiv:2510.04618, 2025)
+- Reflexion Anti-Repeat Lessons (Reflexion, Shinn et al., 2023)
+- Recency + Importance Decay & Spaced Repetition (Generative Agents, 2023; ACT-R)
+- Paged Core / Recall / Archive Memory (CoALA, 2023; MemGPT/Letta, 2023)
+"""
 import argparse
 import json
 import os
@@ -9,13 +33,59 @@ import sys
 from contextlib import contextmanager
 from datetime import datetime, timezone
 
-try:
-    import fcntl
-except ImportError:  # pragma: no cover
-    fcntl = None
+PROJECT_KINDS = ("decision", "lesson", "fact", "blocker", "progress")
+UNIVERSAL_KINDS = ("like", "dislike", "behavior", "fact", "lesson", "decision")
+ALL_KINDS = tuple(dict.fromkeys(PROJECT_KINDS + UNIVERSAL_KINDS))
+VALID_OPS = ("lock", "check", "checkpoint", "revise", "close")
+VALID_STEP_STATUSES = ("pending", "active", "verified", "unverified", "blocked")
 
-VALID_KINDS = ("log", "decision", "handoff", "error", "milestone")
-VALID_STATUSES = ("ok", "warn", "fail", "info")
+DEFAULT_UNIVERSAL_SLOTS = 12
+MAX_UNIVERSAL_SLOTS = 100
+DEFAULT_BOOT_CHARS = 2400
+
+MAX_TEXT_LEN = 320
+MAX_WHY_LEN = 240
+MAX_EVIDENCE_LEN = 240
+
+DECAY_HALF_LIFE_DAYS = {
+    "progress": 7.0,
+    "blocker": 7.0,
+    "fact": 30.0,
+    "decision": 45.0,
+    "lesson": 60.0,
+}
+
+DEFAULT_IMPORTANCE = {
+    "progress": 1,
+    "blocker": 1,
+    "fact": 2,
+    "decision": 3,
+    "lesson": 3,
+    "like": 2,
+    "dislike": 2,
+    "behavior": 3,
+}
+
+ACTIVE_CAPS_PER_KIND = {
+    "progress": 8,
+    "blocker": 8,
+    "fact": 20,
+    "decision": 12,
+    "lesson": 12,
+}
+
+DECAY_ARCHIVE_THRESHOLD = 0.35
+
+STOPWORDS = {
+    "a", "an", "the", "and", "or", "but", "if", "then", "else", "for", "of",
+    "to", "in", "on", "at", "by", "with", "from", "as", "is", "are", "was",
+    "were", "be", "been", "being", "it", "its", "this", "that", "these",
+    "those", "do", "does", "did", "not", "no", "never", "dont", "don't",
+    "avoid", "without", "keep", "only", "must", "should", "can", "will",
+    "make", "use", "using", "into", "over", "under", "about", "any", "all",
+    "my", "our", "your", "user", "task", "file", "files", "code", "change",
+    "changes", "edit", "edits", "touch", "modify", "update", "run",
+}
 
 SCHEMA_SQL = """
 PRAGMA foreign_keys = ON;
@@ -25,2126 +95,1078 @@ CREATE TABLE IF NOT EXISTS meta (
     value TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS goals (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_ask TEXT NOT NULL,
-    expansion TEXT NOT NULL,
-    boundaries_json TEXT NOT NULL,
-    approved TEXT NOT NULL DEFAULT 'pending' CHECK(approved IN ('pending', 'yes', 'no')),
-    status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'archived')),
-    session_id TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL,
-    archived_at TEXT NOT NULL DEFAULT ''
-);
-
-CREATE TABLE IF NOT EXISTS state_snapshots (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    goal_id INTEGER REFERENCES goals(id),
-    current_step TEXT NOT NULL,
-    done_json TEXT NOT NULL DEFAULT '[]',
-    next_step TEXT NOT NULL DEFAULT '',
-    evidence_json TEXT NOT NULL DEFAULT '[]',
-    unverified_json TEXT NOT NULL DEFAULT '[]',
-    session_id TEXT NOT NULL DEFAULT '',
-    updated_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS ledger_entries (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    kind TEXT NOT NULL CHECK(kind IN ('log', 'decision', 'handoff', 'error', 'milestone')),
-    agent TEXT NOT NULL DEFAULT '',
-    summary TEXT NOT NULL,
-    why TEXT NOT NULL DEFAULT '',
-    evidence TEXT NOT NULL DEFAULT '',
-    status TEXT NOT NULL DEFAULT 'ok' CHECK(status IN ('ok', 'warn', 'fail', 'info')),
-    tags_json TEXT NOT NULL DEFAULT '[]',
-    goal_id INTEGER REFERENCES goals(id),
-    session_id TEXT NOT NULL DEFAULT '',
-    parent_entry_id INTEGER REFERENCES ledger_entries(id),
-    created_at TEXT NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_ledger_kind_created ON ledger_entries(kind, created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_ledger_agent_created ON ledger_entries(agent, created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_ledger_status ON ledger_entries(status);
-CREATE INDEX IF NOT EXISTS idx_ledger_session ON ledger_entries(session_id);
-
-CREATE VIRTUAL TABLE IF NOT EXISTS ledger_fts USING fts5(
-    summary,
-    why,
-    evidence,
-    agent,
-    kind,
-    content='ledger_entries',
-    content_rowid='id'
-);
-
-CREATE TRIGGER IF NOT EXISTS ledger_entries_ai AFTER INSERT ON ledger_entries BEGIN
-    INSERT INTO ledger_fts(rowid, summary, why, evidence, agent, kind)
-    VALUES (new.id, new.summary, new.why, new.evidence, new.agent, new.kind);
-END;
-
-CREATE TRIGGER IF NOT EXISTS ledger_entries_ad AFTER DELETE ON ledger_entries BEGIN
-    INSERT INTO ledger_fts(ledger_fts, rowid, summary, why, evidence, agent, kind)
-    VALUES ('delete', old.id, old.summary, old.why, old.evidence, old.agent, old.kind);
-END;
-
-CREATE TRIGGER IF NOT EXISTS ledger_entries_au AFTER UPDATE ON ledger_entries BEGIN
-    INSERT INTO ledger_fts(ledger_fts, rowid, summary, why, evidence, agent, kind)
-    VALUES ('delete', old.id, old.summary, old.why, old.evidence, old.agent, old.kind);
-    INSERT INTO ledger_fts(rowid, summary, why, evidence, agent, kind)
-    VALUES (new.id, new.summary, new.why, new.evidence, new.agent, new.kind);
-END;
-
-CREATE TABLE IF NOT EXISTS evolution_entries (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    task TEXT NOT NULL,
-    decision TEXT NOT NULL CHECK(decision IN ('allowed', 'denied', 'mixed', 'none')),
-    reason TEXT NOT NULL,
-    tools_requested_json TEXT NOT NULL DEFAULT '[]',
-    outcome TEXT NOT NULL DEFAULT '',
-    session_id TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS pending_items (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    category TEXT NOT NULL CHECK(category IN ('tool-install', 'system', 'other')),
-    question TEXT NOT NULL,
-    why TEXT NOT NULL DEFAULT '',
-    context TEXT NOT NULL DEFAULT '',
-    status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open', 'cleared')),
-    confirmed_summary TEXT NOT NULL DEFAULT '',
-    session_id TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL,
-    cleared_at TEXT NOT NULL DEFAULT ''
-);
-
-CREATE TABLE IF NOT EXISTS universal_pages (
+CREATE TABLE IF NOT EXISTS projects (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     slug TEXT NOT NULL UNIQUE,
-    title TEXT NOT NULL,
-    category TEXT NOT NULL DEFAULT 'rules',
-    content TEXT NOT NULL DEFAULT '',
-    pinned INTEGER NOT NULL DEFAULT 1 CHECK(pinned IN (0, 1)),
-    agent TEXT NOT NULL DEFAULT '',
+    display_name TEXT NOT NULL,
+    path TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    last_active_at TEXT NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_universal_category ON universal_pages(category);
-CREATE INDEX IF NOT EXISTS idx_universal_pinned ON universal_pages(pinned DESC, updated_at DESC);
+CREATE TABLE IF NOT EXISTS sessions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    project_id INTEGER REFERENCES projects(id),
+    created_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL
+);
 
-CREATE VIRTUAL TABLE IF NOT EXISTS universal_pages_fts USING fts5(
-    title,
-    category,
-    content,
-    content='universal_pages',
+CREATE INDEX IF NOT EXISTS idx_sessions_sid ON sessions(session_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_proj ON sessions(project_id, last_seen_at DESC);
+
+CREATE TABLE IF NOT EXISTS anchors (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER NOT NULL REFERENCES projects(id),
+    goal TEXT NOT NULL,
+    done_when_json TEXT NOT NULL DEFAULT '[]',
+    boundaries_json TEXT NOT NULL DEFAULT '[]',
+    steps_json TEXT NOT NULL DEFAULT '[]',
+    next_action TEXT NOT NULL DEFAULT '',
+    blockers_json TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'closed')),
+    close_note TEXT NOT NULL DEFAULT '',
+    session_id TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    closed_at TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_anchors_proj_status ON anchors(project_id, status, id DESC);
+
+CREATE TABLE IF NOT EXISTS anchor_revisions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER NOT NULL REFERENCES projects(id),
+    anchor_id INTEGER NOT NULL REFERENCES anchors(id),
+    op TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    snapshot_json TEXT NOT NULL,
+    session_id TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS entries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER REFERENCES projects(id),
+    anchor_id INTEGER REFERENCES anchors(id),
+    kind TEXT NOT NULL CHECK(kind IN ('decision','lesson','fact','blocker','progress','like','dislike','behavior')),
+    slug TEXT NOT NULL DEFAULT '',
+    text TEXT NOT NULL,
+    why TEXT NOT NULL DEFAULT '',
+    evidence TEXT NOT NULL DEFAULT '',
+    verified INTEGER NOT NULL DEFAULT 0,
+    importance INTEGER NOT NULL DEFAULT 2 CHECK(importance IN (1, 2, 3)),
+    pinned INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'archived', 'superseded')),
+    supersedes_id INTEGER,
+    session_id TEXT NOT NULL DEFAULT '',
+    access_count INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    last_accessed_at TEXT NOT NULL,
+    archived_at TEXT NOT NULL DEFAULT '',
+    archive_reason TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_entries_scope_status ON entries(project_id, status, kind, id DESC);
+CREATE INDEX IF NOT EXISTS idx_entries_slug ON entries(project_id, slug, status, id DESC);
+CREATE INDEX IF NOT EXISTS idx_entries_anchor ON entries(anchor_id, status, id DESC);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts USING fts5(
+    slug,
+    text,
+    why,
+    evidence,
+    kind,
+    content='entries',
     content_rowid='id'
 );
 
-CREATE TRIGGER IF NOT EXISTS universal_pages_ai AFTER INSERT ON universal_pages BEGIN
-    INSERT INTO universal_pages_fts(rowid, title, category, content)
-    VALUES (new.id, new.title, new.category, new.content);
+CREATE TRIGGER IF NOT EXISTS entries_ai AFTER INSERT ON entries BEGIN
+    INSERT INTO entries_fts(rowid, slug, text, why, evidence, kind)
+    VALUES (new.id, new.slug, new.text, new.why, new.evidence, new.kind);
 END;
 
-CREATE TRIGGER IF NOT EXISTS universal_pages_ad AFTER DELETE ON universal_pages BEGIN
-    INSERT INTO universal_pages_fts(universal_pages_fts, rowid, title, category, content)
-    VALUES ('delete', old.id, old.title, old.category, old.content);
+CREATE TRIGGER IF NOT EXISTS entries_ad AFTER DELETE ON entries BEGIN
+    INSERT INTO entries_fts(entries_fts, rowid, slug, text, why, evidence, kind)
+    VALUES ('delete', old.id, old.slug, old.text, old.why, old.evidence, old.kind);
 END;
 
-CREATE TRIGGER IF NOT EXISTS universal_pages_au AFTER UPDATE ON universal_pages BEGIN
-    INSERT INTO universal_pages_fts(universal_pages_fts, rowid, title, category, content)
-    VALUES ('delete', old.id, old.title, old.category, old.content);
-    INSERT INTO universal_pages_fts(rowid, title, category, content)
-    VALUES (new.id, new.title, new.category, new.content);
+CREATE TRIGGER IF NOT EXISTS entries_au AFTER UPDATE ON entries BEGIN
+    INSERT INTO entries_fts(entries_fts, rowid, slug, text, why, evidence, kind)
+    VALUES ('delete', old.id, old.slug, old.text, old.why, old.evidence, old.kind);
+    INSERT INTO entries_fts(rowid, slug, text, why, evidence, kind)
+    VALUES (new.id, new.slug, new.text, new.why, new.evidence, new.kind);
 END;
 """
 
 
-def iso_now():
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+def _now_dt():
+    return datetime.now(timezone.utc)
 
 
-def compact_now():
-    return datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+def _fmt_dt(dt):
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def ensure_dirs(root):
-    os.makedirs(root, exist_ok=True)
-    os.makedirs(os.path.join(root, "archive"), exist_ok=True)
+def _now():
+    return _fmt_dt(_now_dt())
 
 
-def atomic_write_text(path, content):
-    parent = os.path.dirname(path)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    tmp_path = path + ".tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        f.write(content)
-    os.replace(tmp_path, path)
-
-
-def read_text(path):
-    with open(path, "r", encoding="utf-8") as f:
-        return f.read()
-
-
-def resolve_memory_root(args, cli_root=None):
-    """Resolve the .memory directory for the target project.
-
-    Priority:
-      1. Explicit `project_dir` (or legacy `memory_root`) in tool arguments.
-      2. Explicit `--root` CLI flag if passed at server startup.
-      3. `<cwd>/.memory` of the current process.
-    """
-    if isinstance(args, dict):
-        mem_root = args.get("memory_root")
-        if isinstance(mem_root, str) and mem_root.strip():
-            return os.path.realpath(os.path.expanduser(mem_root.strip()))
-
-        proj = args.get("project_dir")
-        if proj is not None and not isinstance(proj, str):
-            raise ValueError("project_dir must be a string")
-        if isinstance(proj, str) and proj.strip():
-            norm = os.path.realpath(os.path.expanduser(proj.strip()))
-            if os.path.basename(norm) == ".memory":
-                return norm
-            return os.path.join(norm, ".memory")
-
-    if cli_root:
-        return os.path.realpath(os.path.expanduser(cli_root))
-
-    return os.path.join(os.path.realpath(os.getcwd()), ".memory")
-
-
-@contextmanager
-def file_lock(root):
-    ensure_dirs(root)
-    lock_path = os.path.join(root, ".lock")
-    f = open(lock_path, "a+", encoding="utf-8")
+def _parse_dt(iso):
+    if not iso:
+        return _now_dt()
     try:
-        if fcntl is not None:
-            fcntl.flock(f, fcntl.LOCK_EX)
-        yield
-    finally:
-        if fcntl is not None:
-            try:
-                fcntl.flock(f, fcntl.LOCK_UN)
-            except Exception:
-                pass
-        f.close()
+        return datetime.strptime(iso, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return _now_dt()
+
+
+def _age_label(iso):
+    delta_s = max(0.0, (_now_dt() - _parse_dt(iso)).total_seconds())
+    if delta_s < 3600:
+        return f"{int(delta_s // 60)}m ago"
+    if delta_s < 86400:
+        return f"{int(delta_s // 3600)}h ago"
+    return f"{int(delta_s // 86400)}d ago"
+
+
+def _clean(val, max_len, field_name):
+    if val is None:
+        return ""
+    if not isinstance(val, str):
+        raise ValueError(f"{field_name} must be a string")
+    s = " ".join(val.strip().split())
+    return (s[: max_len - 1] + "…") if len(s) > max_len else s
+
+
+def _clean_list(val, field_name, max_items=12, max_item_len=160):
+    if val is None:
+        return []
+    if not isinstance(val, list):
+        raise ValueError(f"{field_name} must be a list of strings")
+    out = []
+    for item in val[:max_items]:
+        s = _clean(str(item), max_item_len, field_name)
+        if s:
+            out.append(s)
+    return out
+
+
+def _slugify(text):
+    return re.sub(r"[^a-z0-9]+", "-", (text or "").lower()).strip("-")[:64]
+
+
+def _keywords(text):
+    toks = re.findall(r"[a-zA-Z0-9_./:-]{2,}", (text or "").lower())
+    return {
+        t.strip(".,;:!?()[]{}\"'`")
+        for t in toks
+        if len(t.strip(".,;:!?()[]{}\"'`")) >= 2 and t.strip(".,;:!?()[]{}\"'`") not in STOPWORDS
+    }
+
+
+def resolve_db_path(cli_db=None):
+    if cli_db:
+        return os.path.realpath(os.path.expanduser(cli_db))
+    env_db = os.environ.get("ANCHOR_MEMORY_DB", "").strip()
+    if env_db:
+        return os.path.realpath(os.path.expanduser(env_db))
+    for env_var in ("OPENCODE_DATA_DIR", "XDG_DATA_HOME"):
+        v = os.environ.get(env_var, "").strip()
+        if v:
+            return os.path.join(os.path.realpath(os.path.expanduser(v)), "anchor-memory", "memory.db")
+    return os.path.join(os.path.expanduser("~"), ".local", "share", "opencode", "anchor-memory", "memory.db")
 
 
 @contextmanager
-def open_db(root):
-    """Open per-project SQLite ledger DB with WAL mode, schema init, and legacy migration."""
-    ensure_dirs(root)
-    db_path = os.path.join(root, "ledger.db")
-    conn = sqlite3.connect(db_path, timeout=10.0, isolation_level=None)
+def _connect(db_path):
+    os.makedirs(os.path.dirname(db_path), exist_ok=True)
+    conn = sqlite3.connect(db_path, timeout=10.0)
     conn.row_factory = sqlite3.Row
     try:
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA busy_timeout=5000")
-        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA journal_mode = WAL;")
+        conn.execute("PRAGMA busy_timeout = 5000;")
         conn.executescript(SCHEMA_SQL)
-        _ensure_initialized(conn, root)
+        conn.execute(
+            "INSERT OR IGNORE INTO meta (key, value) VALUES ('universal_slot_limit', ?)",
+            (str(DEFAULT_UNIVERSAL_SLOTS),),
+        )
         yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 
 
-def _ensure_initialized(conn, root):
-    row = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
-    if row is not None:
-        return
-    conn.execute("BEGIN")
+def _get_slot_limit(conn):
+    row = conn.execute("SELECT value FROM meta WHERE key='universal_slot_limit'").fetchone()
     try:
-        conn.execute(
-            "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', '2')"
-        )
-        conn.execute(
-            "INSERT OR REPLACE INTO meta(key, value) VALUES ('project_root', ?)",
-            (os.path.dirname(root),),
-        )
-        _migrate_legacy_markdown(conn, root)
-        conn.execute("COMMIT")
+        return max(1, min(MAX_UNIVERSAL_SLOTS, int(row["value"]))) if row else DEFAULT_UNIVERSAL_SLOTS
     except Exception:
-        conn.execute("ROLLBACK")
-        raise
+        return DEFAULT_UNIVERSAL_SLOTS
 
 
-def _parse_legacy_goal(raw):
-    created = iso_now()
-    approved = "pending"
-    user_ask = ""
-    expansion = ""
-    boundaries = []
-    section = None
-    buf = []
-
-    def flush():
-        nonlocal user_ask, expansion
-        txt = "\n".join(buf).strip()
-        if section == "user_ask":
-            user_ask = txt
-        elif section == "expansion":
-            expansion = txt
-
-    for line in raw.splitlines():
-        if line.startswith("created:"):
-            created = line.split(":", 1)[1].strip() or created
-        elif line.startswith("approved:"):
-            cand = line.split(":", 1)[1].strip()
-            if cand in ("pending", "yes", "no"):
-                approved = cand
-        elif line.startswith("## User ask"):
-            flush()
-            buf = []
-            section = "user_ask"
-        elif line.startswith("## Orchestrator expansion"):
-            flush()
-            buf = []
-            section = "expansion"
-        elif line.startswith("## Boundaries"):
-            flush()
-            buf = []
-            section = "boundaries"
-        elif section == "boundaries":
-            stripped = line.strip()
-            if stripped.startswith("- "):
-                boundaries.append(stripped[2:])
-            elif stripped:
-                boundaries.append(stripped)
-        elif section in ("user_ask", "expansion"):
-            buf.append(line)
-    flush()
-    return {
-        "created_at": created,
-        "approved": approved,
-        "user_ask": user_ask or raw.strip(),
-        "expansion": expansion,
-        "boundaries": boundaries,
-    }
-
-
-def _parse_legacy_state(raw):
-    updated = iso_now()
-    done = []
-    current_step = ""
-    next_step = ""
-    evidence = []
-    unverified = []
-    section = None
-    cur_buf = []
-    next_buf = []
-
-    for line in raw.splitlines():
-        if line.startswith("updated:"):
-            updated = line.split(":", 1)[1].strip() or updated
-        elif line.startswith("## Done"):
-            section = "done"
-        elif line.startswith("## Current step"):
-            section = "current"
-        elif line.startswith("## Next step"):
-            section = "next"
-        elif line.startswith("## Evidence"):
-            section = "evidence"
-        elif line.startswith("## Unverified"):
-            section = "unverified"
-        elif section == "done" and line.startswith("- ") and line != "- (none)":
-            done.append(line[2:])
-        elif section == "current":
-            cur_buf.append(line)
-        elif section == "next" and line != "- (none)":
-            next_buf.append(line)
-        elif section == "evidence" and line.startswith("- ") and line != "- (none)":
-            evidence.append(line[2:])
-        elif section == "unverified" and line.startswith("- ") and line != "- (none)":
-            unverified.append(line[2:])
-
-    current_step = "\n".join(cur_buf).strip() or "(migrated state)"
-    next_step = "\n".join(next_buf).strip()
-    return {
-        "updated_at": updated,
-        "done": done,
-        "current_step": current_step,
-        "next_step": next_step,
-        "evidence": evidence,
-        "unverified": unverified,
-    }
-
-
-def _parse_legacy_ledger(raw, kind):
-    entries = []
-    cur = None
-    pat = re.compile(r"^##\s+(\S+)\s*\[\s*([^\]]*)\s*\]\s*(.*)$")
-    for line in raw.splitlines():
-        m = pat.match(line)
-        if m:
-            if cur is not None:
-                entries.append(cur)
-            cur = {
-                "created_at": m.group(1),
-                "agent": m.group(2).strip(),
-                "summary": m.group(3).strip(),
-                "evidence": "",
-                "kind": kind,
-            }
-        elif cur is not None:
-            if line.startswith("evidence:"):
-                cur["evidence"] = line.split(":", 1)[1].strip()
-            elif line.strip():
-                if cur["evidence"]:
-                    cur["evidence"] += "\n" + line.strip()
-                else:
-                    cur["summary"] = (cur["summary"] + " " + line.strip()).strip()
-    if cur is not None:
-        entries.append(cur)
-    return entries
-
-
-def _parse_legacy_evolution(raw):
-    entries = []
-    for line in raw.splitlines():
-        if not line.startswith("## "):
-            continue
-        parts = [p.strip() for p in line[3:].split(" | ")]
-        if len(parts) < 5:
-            continue
-        ts = parts[0]
-        kv = {}
-        for p in parts[1:]:
-            if ":" in p:
-                k, v = p.split(":", 1)
-                kv[k.strip()] = v.strip()
-        decision = kv.get("decision", "none")
-        if decision not in ("allowed", "denied", "mixed", "none"):
-            decision = "none"
-        tools_raw = kv.get("tools", "none")
-        tools = [] if tools_raw in ("", "none") else [t.strip() for t in tools_raw.split(",") if t.strip()]
-        outcome = kv.get("outcome", "")
-        if outcome == "-":
-            outcome = ""
-        entries.append({
-            "created_at": ts,
-            "task": kv.get("task", ""),
-            "tools": tools,
-            "decision": decision,
-            "reason": kv.get("reason", ""),
-            "outcome": outcome,
-        })
-    return entries
-
-
-def _parse_legacy_pending(raw):
-    items = []
-    cur = None
-    pat = re.compile(r"^###\s+(\S+)\s+\[([^\]]+)\]\s+(.*)$")
-    for line in raw.splitlines():
-        m = pat.match(line)
-        if m:
-            if cur is not None:
-                items.append(cur)
-            cat = m.group(2).strip()
-            if cat not in ("tool-install", "system", "other"):
-                cat = "other"
-            cur = {
-                "created_at": m.group(1),
-                "category": cat,
-                "question": m.group(3).strip(),
-                "why": "",
-                "context": "",
-            }
-        elif cur is not None:
-            if line.startswith("why:"):
-                cur["why"] = line.split(":", 1)[1].strip()
-            elif line.startswith("context:"):
-                cur["context"] = line.split(":", 1)[1].strip()
-    if cur is not None:
-        items.append(cur)
-    return items
-
-
-def _migrate_legacy_markdown(conn, root):
-    goal_id = None
-    gpath = os.path.join(root, "GOAL.md")
-    if os.path.exists(gpath):
-        g = _parse_legacy_goal(read_text(gpath))
-        cur = conn.execute(
-            """
-            INSERT INTO goals (user_ask, expansion, boundaries_json, approved, status, session_id, created_at)
-            VALUES (?, ?, ?, ?, 'active', '', ?)
-            """,
-            (g["user_ask"], g["expansion"], json.dumps(g["boundaries"]), g["approved"], g["created_at"]),
-        )
-        goal_id = cur.lastrowid
-
-    spath = os.path.join(root, "STATE.md")
-    if os.path.exists(spath):
-        s = _parse_legacy_state(read_text(spath))
-        conn.execute(
-            """
-            INSERT INTO state_snapshots (goal_id, current_step, done_json, next_step, evidence_json, unverified_json, session_id, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, '', ?)
-            """,
-            (
-                goal_id,
-                s["current_step"],
-                json.dumps(s["done"]),
-                s["next_step"],
-                json.dumps(s["evidence"]),
-                json.dumps(s["unverified"]),
-                s["updated_at"],
-            ),
-        )
-
-    for fname, kind in (("LOG.md", "log"), ("DECISIONS.md", "decision")):
-        fpath = os.path.join(root, fname)
-        if os.path.exists(fpath):
-            for entry in _parse_legacy_ledger(read_text(fpath), kind):
-                conn.execute(
-                    """
-                    INSERT INTO ledger_entries (kind, agent, summary, why, evidence, status, tags_json, goal_id, session_id, created_at)
-                    VALUES (?, ?, ?, '', ?, 'ok', '[]', ?, '', ?)
-                    """,
-                    (kind, entry["agent"], entry["summary"], entry["evidence"], goal_id, entry["created_at"]),
-                )
-
-    epath = os.path.join(root, "EVOLUTION.md")
-    if os.path.exists(epath):
-        for ev in _parse_legacy_evolution(read_text(epath)):
-            conn.execute(
-                """
-                INSERT INTO evolution_entries (task, decision, reason, tools_requested_json, outcome, session_id, created_at)
-                VALUES (?, ?, ?, ?, ?, '', ?)
-                """,
-                (ev["task"], ev["decision"], ev["reason"], json.dumps(ev["tools"]), ev["outcome"], ev["created_at"]),
-            )
-
-    ppath = os.path.join(root, "PENDING.md")
-    if os.path.exists(ppath):
-        for p in _parse_legacy_pending(read_text(ppath)):
-            conn.execute(
-                """
-                INSERT INTO pending_items (category, question, why, context, status, session_id, created_at)
-                VALUES (?, ?, ?, ?, 'open', '', ?)
-                """,
-                (p["category"], p["question"], p["why"], p["context"], p["created_at"]),
-            )
-
-
-# ---------------- Markdown formatting & mirrors ----------------
-
-def _format_goal_row(row):
-    if row is None:
-        return "NO_GOAL_SET"
-    boundaries = json.loads(row["boundaries_json"])
-    lines = [
-        "# GOAL (verbatim \u2014 never paraphrase)",
-        "created: " + row["created_at"],
-        "approved: " + row["approved"],
-        "",
-        "## User ask (verbatim)",
-        row["user_ask"],
-        "",
-        "## Orchestrator expansion (verbatim)",
-        row["expansion"],
-        "",
-        "## Boundaries",
-    ]
-    for b in boundaries:
-        lines.append("- " + b)
-    return "\n".join(lines) + "\n"
-
-
-def _format_state_row(row):
-    if row is None:
-        return "(missing)"
-
-    def fmt_list(vals):
-        if not vals:
-            return "- (none)"
-        return "\n".join("- " + v for v in vals)
-
-    done = json.loads(row["done_json"])
-    evidence = json.loads(row["evidence_json"])
-    unverified = json.loads(row["unverified_json"])
-    next_txt = row["next_step"] if row["next_step"] else "- (none)"
-    parts = [
-        "# STATE",
-        "updated: " + row["updated_at"],
-        "## Done",
-        fmt_list(done),
-        "## Current step",
-        row["current_step"],
-        "## Next step",
-        next_txt,
-        "## Evidence",
-        fmt_list(evidence),
-        "## Unverified",
-        fmt_list(unverified),
-    ]
-    return "\n".join(parts) + "\n"
-
-
-def _format_ledger_entry(row):
-    agent = row["agent"] if row["agent"] else "unknown"
-    head = "## {ts} [#{id}] [{agent}] [{kind}/{status}] {summary}".format(
-        ts=row["created_at"],
-        id=row["id"],
-        agent=agent,
-        kind=row["kind"],
-        status=row["status"],
-        summary=row["summary"],
+def _set_slot_limit(conn, new_limit):
+    clamped = max(1, min(MAX_UNIVERSAL_SLOTS, int(new_limit)))
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES ('universal_slot_limit', ?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (str(clamped),),
     )
-    lines = [head]
-    if row["why"]:
-        lines.append("why: " + row["why"])
-    if row["evidence"]:
-        lines.append("evidence: " + row["evidence"])
-    tags = json.loads(row["tags_json"]) if row["tags_json"] else []
-    if tags:
-        lines.append("tags: " + ", ".join(tags))
-    if row["session_id"]:
-        lines.append("session: " + row["session_id"])
+    return clamped
+
+
+def _register_session(conn, session_id, project_id):
+    sid = (session_id or "").strip()[:120]
+    if not sid:
+        return
+    now = _now()
+    if project_id is None:
+        row = conn.execute(
+            "SELECT id FROM sessions WHERE session_id=? AND project_id IS NULL LIMIT 1", (sid,)
+        ).fetchone()
+    else:
+        row = conn.execute(
+            "SELECT id FROM sessions WHERE session_id=? AND project_id=? LIMIT 1", (sid, project_id)
+        ).fetchone()
+    if row:
+        conn.execute("UPDATE sessions SET last_seen_at=? WHERE id=?", (now, row["id"]))
+    else:
+        conn.execute(
+            "INSERT INTO sessions (session_id, project_id, created_at, last_seen_at) VALUES (?, ?, ?, ?)",
+            (sid, project_id, now, now),
+        )
+
+
+def _get_or_create_project(conn, project_name, project_path="", create=True, session_id=""):
+    raw = (project_name or "").strip()
+    if not raw:
+        return None
+    slug = _slugify(raw)
+    if not slug:
+        raise ValueError("project name must contain alphanumeric characters")
+    now = _now()
+    row = conn.execute("SELECT * FROM projects WHERE slug=? LIMIT 1", (slug,)).fetchone()
+    if row:
+        if project_path and project_path != row["path"]:
+            conn.execute(
+                "UPDATE projects SET path=?, last_active_at=? WHERE id=?",
+                (_clean(project_path, 240, "project_path"), now, row["id"]),
+            )
+        else:
+            conn.execute("UPDATE projects SET last_active_at=? WHERE id=?", (now, row["id"]))
+        row = conn.execute("SELECT * FROM projects WHERE id=?", (row["id"],)).fetchone()
+    elif create:
+        cur = conn.execute(
+            "INSERT INTO projects (slug, display_name, path, created_at, last_active_at) VALUES (?, ?, ?, ?, ?)",
+            (slug, _clean(raw, 80, "project"), _clean(project_path, 240, "project_path"), now, now),
+        )
+        row = conn.execute("SELECT * FROM projects WHERE id=?", (cur.lastrowid,)).fetchone()
+    else:
+        return None
+    _register_session(conn, session_id, row["id"])
+    return row
+
+
+def _retention_score(row, now_dt=None):
+    if now_dt is None:
+        now_dt = _now_dt()
+    half_life = DECAY_HALF_LIFE_DAYS.get(row["kind"], 30.0)
+    last_dt = _parse_dt(row["last_accessed_at"] or row["created_at"])
+    age_days = max(0.0, (now_dt - last_dt).total_seconds() / 86400.0)
+    # Mild spaced-repetition boost from recalls (capped at +0.6)
+    recall_boost = min(0.6, 0.1 * max(0, int(row["access_count"] or 0)))
+    eff_importance = float(row["importance"] or 2) + recall_boost
+    return eff_importance * (0.5 ** (age_days / half_life))
+
+
+def _decay_project(conn, project_id):
+    """Deterministic time + capacity decay sweep; moves stale entries to 'archived'."""
+    now_dt = _now_dt()
+    now_s = _fmt_dt(now_dt)
+    archived = 0
+    rows = conn.execute(
+        "SELECT id, kind, importance, pinned, access_count, created_at, last_accessed_at "
+        "FROM entries WHERE project_id=? AND status='active' AND pinned=0",
+        (project_id,),
+    ).fetchall()
+
+    # 1. Time decay sweep
+    survivors_by_kind = {}
+    for r in rows:
+        score = _retention_score(r, now_dt)
+        if score < DECAY_ARCHIVE_THRESHOLD:
+            conn.execute(
+                "UPDATE entries SET status='archived', archived_at=?, archive_reason='time_decay' WHERE id=?",
+                (now_s, r["id"]),
+            )
+            archived += 1
+        else:
+            survivors_by_kind.setdefault(r["kind"], []).append((score, r["id"]))
+
+    # 2. Capacity pressure sweep (keep highest-retention entries per kind)
+    for kind, items in survivors_by_kind.items():
+        cap = ACTIVE_CAPS_PER_KIND.get(kind, 16)
+        if len(items) <= cap:
+            continue
+        items.sort(key=lambda x: (x[0], x[1]))  # lowest score / oldest id first
+        overflow = len(items) - cap
+        for _, eid in items[:overflow]:
+            conn.execute(
+                "UPDATE entries SET status='archived', archived_at=?, archive_reason='capacity' WHERE id=?",
+                (now_s, eid),
+            )
+            archived += 1
+    return archived
+
+
+def _normalize_items(items, key="text"):
+    out = []
+    for i, it in enumerate(items or [], 1):
+        if isinstance(it, dict):
+            text = _clean(str(it.get(key) or it.get("label") or it.get("title") or ""), 160, key)
+            if not text:
+                continue
+            status = str(it.get("status") or "pending").lower()
+            if status not in VALID_STEP_STATUSES:
+                status = "pending"
+            ev = _clean(str(it.get("evidence") or ""), MAX_EVIDENCE_LEN, "evidence")
+            if status == "verified" and not ev:
+                status = "unverified"
+            out.append({"id": int(it.get("id") or i), key: text, "status": status, "evidence": ev})
+        else:
+            text = _clean(str(it), 160, key)
+            if text:
+                out.append({"id": i, key: text, "status": "pending", "evidence": ""})
+    return out
+
+
+def _update_item_list(raw_json, updates, key="text"):
+    items = json.loads(raw_json)
+    warnings = []
+    by_id = {int(it["id"]): it for it in items}
+    for upd in updates or []:
+        if not isinstance(upd, dict):
+            continue
+        uid = upd.get("id")
+        if uid is None or int(uid) not in by_id:
+            warnings.append(f"unknown item id: {uid}")
+            continue
+        item = by_id[int(uid)]
+        if "status" in upd and upd["status"] is not None:
+            st = str(upd["status"]).lower()
+            if st not in VALID_STEP_STATUSES:
+                raise ValueError(f"invalid status {st!r}; expected one of {VALID_STEP_STATUSES}")
+            ev = _clean(upd.get("evidence"), MAX_EVIDENCE_LEN, "evidence") if "evidence" in upd else item.get("evidence", "")
+            if st == "verified" and not ev:
+                item["status"] = "unverified"
+                warnings.append(f"item #{uid} downgraded to unverified (no evidence provided)")
+            else:
+                item["status"] = st
+                if "evidence" in upd:
+                    item["evidence"] = ev
+        elif "evidence" in upd and upd["evidence"] is not None:
+            item["evidence"] = _clean(upd["evidence"], MAX_EVIDENCE_LEN, "evidence")
+        if key in upd and upd[key]:
+            item[key] = _clean(upd[key], 160, key)
+    return items, warnings
+
+
+def _active_anchor(conn, project_id):
+    return conn.execute(
+        "SELECT * FROM anchors WHERE project_id=? AND status='active' ORDER BY id DESC LIMIT 1",
+        (project_id,),
+    ).fetchone()
+
+
+def _record_revision(conn, project_id, anchor_id, op, reason, snapshot, session_id):
+    conn.execute(
+        "INSERT INTO anchor_revisions (project_id, anchor_id, op, reason, snapshot_json, session_id, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (project_id, anchor_id, op, reason, json.dumps(snapshot), session_id, _now()),
+    )
+
+
+def _pin_strip(conn, project_row):
+    if project_row is None:
+        used = conn.execute(
+            "SELECT COUNT(*) AS c FROM entries WHERE project_id IS NULL AND status='active'"
+        ).fetchone()["c"]
+        limit = _get_slot_limit(conn)
+        return f"[PIN UNIVERSAL] slots={used}/{limit}"
+    pid = project_row["id"]
+    row = _active_anchor(conn, pid)
+    if not row:
+        return f"[PIN {project_row['slug']}] No active anchor."
+    dw = json.loads(row["done_when_json"])
+    v_n = sum(1 for d in dw if d.get("status") == "verified")
+    goal_s = row["goal"][:85] + ("…" if len(row["goal"]) > 85 else "")
+    parts = [f"ANCHOR #{row['id']} ({project_row['slug']}): {goal_s}"]
+    if dw:
+        parts.append(f"done={v_n}/{len(dw)}")
+    b_n = len(json.loads(row["boundaries_json"]))
+    if b_n:
+        parts.append(f"rules={b_n}")
+    if row["next_action"]:
+        parts.append(f"next={row['next_action'][:55]}")
+    parts.append(f"upd={_age_label(row['updated_at'])}")
+    return "[PIN] " + " | ".join(parts)
+
+
+def _format_anchor_block(proj_slug, row):
+    dw = json.loads(row["done_when_json"])
+    bounds = json.loads(row["boundaries_json"])
+    steps = json.loads(row["steps_json"])
+    blockers = json.loads(row["blockers_json"])
+    out = [f"[ANCHOR #{row['id']} | project={proj_slug} | updated {_age_label(row['updated_at'])}] {row['goal']}"]
+    if bounds:
+        out.append("BOUNDARIES: " + " | ".join(bounds))
+    if dw:
+        out.append("DONE_WHEN: " + " ; ".join(
+            f"{'✓' if d['status']=='verified' else ('?' if d['status']=='unverified' else '·')}#{d['id']} {d['text']}"
+            + (f" ({d['evidence']})" if d.get("evidence") else "")
+            for d in dw
+        ))
+    if steps:
+        marks = {"verified": "✓", "active": "▶", "blocked": "!", "unverified": "?"}
+        out.append("STEPS: " + " ; ".join(f"{marks.get(s['status'], '·')}#{s['id']} {s['text']}" for s in steps))
+    if row["next_action"]:
+        out.append(f"NEXT: {row['next_action']}")
+    if blockers:
+        out.append("BLOCKERS: " + " | ".join(blockers))
+    return "\n".join(out)
+
+
+def _format_universal_block(conn):
+    limit = _get_slot_limit(conn)
+    rows = conn.execute(
+        "SELECT id, kind, slug, text, pinned FROM entries "
+        "WHERE project_id IS NULL AND status='active' ORDER BY kind, id DESC"
+    ).fetchall()
+    used = len(rows)
+    header = f"[UNIVERSAL USER MEMORY | slots={used}/{limit}]"
+    if not rows:
+        return header + "\n_Empty. Save concise user likes, dislikes, behavior notes, or universal prefs via mem_record (no project)._"
+    lines = [header]
+    for r in rows:
+        slug = f"`{r['slug']}`: " if r["slug"] else ""
+        pin = " *" if r["pinned"] else ""
+        lines.append(f"- u#{r['id']} [{r['kind']}]{pin} {slug}{r['text']}")
     return "\n".join(lines)
 
 
-_ROOT_SESSION_CACHE = {}
+def _fts_safe_query(raw):
+    toks = [t for t in re.findall(r"[a-zA-Z0-9_]+", (raw or "").strip()) if len(t) >= 2]
+    return " AND ".join(f'"{t}"*' for t in toks[:8]) if toks else ""
 
 
-def _find_opencode_db():
-    candidates = []
-    for env_var in ("OPENCODE_DATA_DIR", "XDG_DATA_HOME"):
-        val = os.environ.get(env_var, "").strip()
-        if val:
-            candidates.append(os.path.join(val, "opencode", "opencode.db"))
-            candidates.append(os.path.join(val, "opencode.db"))
-    candidates.append(os.path.expanduser("~/.local/share/opencode/opencode.db"))
-    for p in candidates:
-        if os.path.isfile(p):
-            return p
-    return None
+def do_mem_boot(db_path, args, session_id=""):
+    project_arg = (args.get("project") or "").strip() if isinstance(args.get("project"), str) else ""
+    project_path = (args.get("project_path") or "").strip() if isinstance(args.get("project_path"), str) else ""
+    focus = str(args.get("focus") or "all").lower()
+    if focus not in ("all", "decisions", "lessons", "facts", "history", "projects"):
+        raise ValueError("focus must be one of: all, decisions, lessons, facts, history, projects")
+    include_universal = bool(args.get("include_universal", False))
+    max_chars = max(600, min(8000, int(args.get("max_chars") or DEFAULT_BOOT_CHARS)))
 
+    with _connect(db_path) as conn:
+        if focus == "projects":
+            prows = conn.execute(
+                "SELECT p.id, p.slug, p.display_name, p.path, p.last_active_at, "
+                "(SELECT COUNT(*) FROM sessions s WHERE s.project_id=p.id) AS sess_n, "
+                "(SELECT COUNT(*) FROM entries e WHERE e.project_id=p.id AND e.status='active') AS act_n, "
+                "(SELECT COUNT(*) FROM entries e WHERE e.project_id=p.id AND e.status='archived') AS arc_n, "
+                "(SELECT goal FROM anchors a WHERE a.project_id=p.id AND a.status='active' ORDER BY a.id DESC LIMIT 1) AS goal "
+                "FROM projects p ORDER BY p.last_active_at DESC LIMIT 20"
+            ).fetchall()
+            if not prows:
+                return "[PROJECTS] None registered yet."
+            lines = ["[PROJECTS]"]
+            for p in prows:
+                g = f" | anchor: {p['goal'][:60]}" if p["goal"] else ""
+                lines.append(
+                    f"- `{p['slug']}` (sessions={p['sess_n']}, active={p['act_n']}, archived={p['arc_n']}, {_age_label(p['last_active_at'])}){g}"
+                )
+            return "\n".join(lines)[:max_chars]
 
-def resolve_root_session_id(sid):
-    """Resolve an OpenCode session_id to its top-level root session_id.
+        # No project passed -> STRICTLY UNIVERSAL SPACE (zero cross-project leakage)
+        if not project_arg:
+            _register_session(conn, session_id, None)
+            text = _format_universal_block(conn)
+            return text[:max_chars]
 
-    Subagent sessions inherit their parent/root session's ledger while separate
-    top-level sessions remain strictly isolated from each other.
-    """
-    if not isinstance(sid, str) or not sid.strip():
-        return ""
-    sid = sid.strip()
-    if sid in _ROOT_SESSION_CACHE:
-        return _ROOT_SESSION_CACHE[sid]
-    db_path = _find_opencode_db()
-    if not db_path:
-        return sid
-    cur = sid
-    seen = {cur}
-    try:
-        conn = sqlite3.connect("file:" + db_path + "?mode=ro", uri=True, timeout=1.0)
-        try:
-            for _ in range(16):
-                row = conn.execute(
-                    "SELECT parent_id FROM session WHERE id = ?", (cur,)
-                ).fetchone()
-                if row is None or not row[0]:
-                    break
-                parent = row[0]
-                if parent in seen:
-                    break
-                seen.add(parent)
-                cur = parent
-        finally:
-            conn.close()
-    except Exception:
-        return sid
-    _ROOT_SESSION_CACHE[sid] = cur
-    return cur
+        # Project space (registers project & session under it)
+        proj = _get_or_create_project(conn, project_arg, project_path=project_path, create=False, session_id=session_id)
+        if not proj:
+            base = f"[PROJECT `{_slugify(project_arg)}`] Not registered yet. Call mem_anchor(op='lock', project=...) or mem_record(project=...) to register it."
+            if include_universal:
+                base += "\n\n" + _format_universal_block(conn)
+            return base[:max_chars]
 
+        pid = proj["id"]
+        decayed_now = _decay_project(conn, pid)
+        sections = []
 
-def _session_dir(root, session_id):
-    if session_id:
-        safe = re.sub(r"[^A-Za-z0-9._-]", "_", session_id)
-        sdir = os.path.join(root, "sessions", safe)
-        os.makedirs(os.path.join(sdir, "archive"), exist_ok=True)
-        return sdir
-    return root
-
-
-def _sync_goal_md(conn, root, session_id=""):
-    row = conn.execute(
-        "SELECT * FROM goals WHERE status = 'active' AND session_id = ? ORDER BY id DESC LIMIT 1",
-        (session_id,),
-    ).fetchone()
-    if row is not None:
-        atomic_write_text(os.path.join(_session_dir(root, session_id), "GOAL.md"), _format_goal_row(row))
-
-
-def _sync_state_md(conn, root, session_id=""):
-    row = conn.execute(
-        "SELECT * FROM state_snapshots WHERE session_id = ? ORDER BY id DESC LIMIT 1",
-        (session_id,),
-    ).fetchone()
-    if row is not None:
-        atomic_write_text(os.path.join(_session_dir(root, session_id), "STATE.md"), _format_state_row(row))
-
-
-def _sync_ledger_md(conn, root, kind, session_id=""):
-    if kind == "decision":
-        rows = conn.execute(
-            "SELECT * FROM ledger_entries WHERE kind = 'decision' AND session_id = ? ORDER BY id ASC",
-            (session_id,),
-        ).fetchall()
-        fname = "DECISIONS.md"
-    else:
-        rows = conn.execute(
-            "SELECT * FROM ledger_entries WHERE kind != 'decision' AND session_id = ? ORDER BY id ASC",
-            (session_id,),
-        ).fetchall()
-        fname = "LOG.md"
-    body = "\n\n".join(_format_ledger_entry(r) for r in rows)
-    if body:
-        body += "\n\n"
-    atomic_write_text(os.path.join(_session_dir(root, session_id), fname), body)
-
-
-def _sync_evolution_md(conn, root, session_id=""):
-    rows = conn.execute(
-        "SELECT * FROM evolution_entries WHERE session_id = ? ORDER BY id ASC",
-        (session_id,),
-    ).fetchall()
-    lines = []
-    for r in rows:
-        tools = json.loads(r["tools_requested_json"])
-        tools_str = ",".join(tools) if tools else "none"
-        outcome_str = r["outcome"] if r["outcome"] else "-"
-        lines.append(
-            "## {ts} | task: {task} | tools: {tools} | decision: {dec} | reason: {reason} | outcome: {out}".format(
-                ts=r["created_at"],
-                task=r["task"],
-                tools=tools_str,
-                dec=r["decision"],
-                reason=r["reason"],
-                out=outcome_str,
-            )
-        )
-    atomic_write_text(
-        os.path.join(_session_dir(root, session_id), "EVOLUTION.md"),
-        ("\n".join(lines) + "\n") if lines else "",
-    )
-
-
-def _sync_pending_md(conn, root, session_id=""):
-    rows = conn.execute(
-        "SELECT * FROM pending_items WHERE status = 'open' AND session_id = ? ORDER BY id ASC",
-        (session_id,),
-    ).fetchall()
-    sdir = _session_dir(root, session_id)
-    if not rows:
-        atomic_write_text(os.path.join(sdir, "PENDING.md"), "# PENDING (empty)\n")
-        return
-    blocks = ["# PENDING (open)"]
-    for r in rows:
-        blocks.append(
-            "### {ts} [{cat}] {q}\nwhy: {why}\ncontext: {ctx}".format(
-                ts=r["created_at"],
-                cat=r["category"],
-                q=r["question"],
-                why=r["why"],
-                ctx=r["context"],
-            )
-        )
-    atomic_write_text(os.path.join(sdir, "PENDING.md"), "\n\n".join(blocks) + "\n\n")
-
-
-def _active_goal_id(conn, session_id=""):
-    row = conn.execute(
-        "SELECT id FROM goals WHERE status = 'active' AND session_id = ? ORDER BY id DESC LIMIT 1",
-        (session_id,),
-    ).fetchone()
-    return row["id"] if row is not None else None
-
-
-def _slugify(text):
-    slug = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
-    return slug or "page"
-
-
-def _universal_dir(root):
-    udir = os.path.join(root, "universal")
-    os.makedirs(os.path.join(udir, "archive"), exist_ok=True)
-    return udir
-
-
-def _format_universal_page(row):
-    return (
-        "# {title}\n"
-        "slug: {slug} | category: {cat} | pinned: {pin} | agent: {ag} | updated: {upd}\n\n"
-        "{content}\n"
-    ).format(
-        title=row["title"],
-        slug=row["slug"],
-        cat=row["category"],
-        pin="true" if row["pinned"] else "false",
-        ag=row["agent"] or "-",
-        upd=row["updated_at"],
-        content=row["content"].rstrip(),
-    )
-
-
-def _sync_universal_md(conn, root, slug=None):
-    udir = _universal_dir(root)
-    if slug:
-        row = conn.execute("SELECT * FROM universal_pages WHERE slug = ?", (slug,)).fetchone()
-        if row is not None:
-            atomic_write_text(os.path.join(udir, slug + ".md"), _format_universal_page(row))
-    rows = conn.execute(
-        "SELECT slug, title, category, pinned, agent, updated_at FROM universal_pages ORDER BY pinned DESC, updated_at DESC, id DESC"
-    ).fetchall()
-    if not rows:
-        atomic_write_text(os.path.join(root, "UNIVERSAL_INDEX.md"), "# UNIVERSAL LEDGER (empty)\n")
-        return
-    lines = ["# UNIVERSAL LEDGER INDEX"]
-    for r in rows:
-        pin = "[PINNED] " if r["pinned"] else ""
-        lines.append(
-            "- {pin}**{title}** (`{slug}`) [{cat}] — updated {upd} (by {ag})".format(
-                pin=pin,
-                title=r["title"],
-                slug=r["slug"],
-                cat=r["category"],
-                upd=r["updated_at"],
-                ag=r["agent"] or "-",
-            )
-        )
-    atomic_write_text(os.path.join(root, "UNIVERSAL_INDEX.md"), "\n".join(lines) + "\n")
-
-
-def _format_universal_context(conn):
-    rows = conn.execute(
-        "SELECT * FROM universal_pages ORDER BY pinned DESC, updated_at DESC, id DESC"
-    ).fetchall()
-    if not rows:
-        return "(empty — no universal rules/constraint pages yet)"
-    pinned_blocks = []
-    unpinned_lines = []
-    for r in rows:
-        if r["pinned"]:
-            pinned_blocks.append(_format_universal_page(r).rstrip())
+        if focus == "history":
+            closed = conn.execute(
+                "SELECT id, goal, close_note, closed_at FROM anchors WHERE project_id=? AND status='closed' ORDER BY id DESC LIMIT 6",
+                (pid,),
+            ).fetchall()
+            revs = conn.execute(
+                "SELECT anchor_id, op, reason, created_at FROM anchor_revisions WHERE project_id=? ORDER BY id DESC LIMIT 12",
+                (pid,),
+            ).fetchall()
+            sessions = conn.execute(
+                "SELECT session_id, last_seen_at FROM sessions WHERE project_id=? ORDER BY last_seen_at DESC LIMIT 8",
+                (pid,),
+            ).fetchall()
+            if closed:
+                sections.append("[CLOSED ANCHORS]\n" + "\n".join(
+                    f"- #{r['id']} {r['goal']} ({r['closed_at']}) {r['close_note']}".strip() for r in closed
+                ))
+            if revs:
+                sections.append("[ANCHOR REVISIONS]\n" + "\n".join(
+                    f"- anchor#{r['anchor_id']} {r['op']} ({_age_label(r['created_at'])}): {r['reason']}" for r in revs
+                ))
+            if sessions:
+                sections.append("[SESSIONS]\n" + "\n".join(
+                    f"- {r['session_id']} ({_age_label(r['last_seen_at'])})" for r in sessions
+                ))
+            if not sections:
+                sections.append(f"[HISTORY `{proj['slug']}`] Empty.")
         else:
-            unpinned_lines.append(
-                "- {title} (slug: {slug}, category: {cat}, updated: {upd})".format(
-                    title=r["title"], slug=r["slug"], cat=r["category"], upd=r["updated_at"]
-                )
-            )
-    parts = []
-    if pinned_blocks:
-        parts.append("\n\n---\n\n".join(pinned_blocks))
-    if unpinned_lines:
-        parts.append("Other universal pages (use universal_read):\n" + "\n".join(unpinned_lines))
-    return "\n\n".join(parts)
-
-
-# ---------------- tools ----------------
-
-def do_goal_set(root, args, session_id=""):
-    if not isinstance(args, dict):
-        raise ValueError("arguments must be an object")
-    for k in ("user_ask", "expansion", "boundaries"):
-        if k not in args:
-            raise ValueError("missing required argument: " + k)
-    user_ask = args["user_ask"]
-    expansion = args["expansion"]
-    boundaries = args["boundaries"]
-    approved = args.get("approved", "pending")
-    if not isinstance(user_ask, str):
-        raise ValueError("user_ask must be a string")
-    if not isinstance(expansion, str):
-        raise ValueError("expansion must be a string")
-    if not isinstance(boundaries, list) or any(not isinstance(b, str) for b in boundaries):
-        raise ValueError("boundaries must be an array of string")
-    if approved not in ("pending", "yes", "no"):
-        raise ValueError("approved must be one of pending, yes, no")
-
-    ts = iso_now()
-    with file_lock(root):
-        sdir = _session_dir(root, session_id)
-        goal_path = os.path.join(sdir, "GOAL.md")
-        if os.path.exists(goal_path):
-            arch = os.path.join(sdir, "archive", "GOAL-" + compact_now() + ".md")
-            os.replace(goal_path, arch)
-        with open_db(root) as conn:
-            conn.execute("BEGIN")
-            try:
-                conn.execute(
-                    "UPDATE goals SET status = 'archived', archived_at = ? WHERE status = 'active' AND session_id = ?",
-                    (ts, session_id),
-                )
-                cur = conn.execute(
-                    """
-                    INSERT INTO goals (user_ask, expansion, boundaries_json, approved, status, session_id, created_at)
-                    VALUES (?, ?, ?, ?, 'active', ?, ?)
-                    """,
-                    (user_ask, expansion, json.dumps(boundaries), approved, session_id, ts),
-                )
-                goal_id = cur.lastrowid
-                conn.execute(
-                    """
-                    INSERT INTO ledger_entries (kind, agent, summary, why, evidence, status, tags_json, goal_id, session_id, created_at)
-                    VALUES ('milestone', 'orchestrator', ?, '', ?, 'info', '["goal"]', ?, ?, ?)
-                    """,
-                    (
-                        "Goal set: " + user_ask.splitlines()[0][:200],
-                        "approved=" + approved,
-                        goal_id,
-                        session_id,
-                        ts,
-                    ),
-                )
-                conn.execute("COMMIT")
-            except Exception:
-                conn.execute("ROLLBACK")
-                raise
-            _sync_goal_md(conn, root, session_id)
-            _sync_ledger_md(conn, root, "log", session_id)
-    return "GOAL_SET root=" + root + " session=" + (session_id or "default")
-
-
-def do_goal_get(root, args, session_id=""):
-    with file_lock(root):
-        with open_db(root) as conn:
-            row = conn.execute(
-                "SELECT * FROM goals WHERE status = 'active' AND session_id = ? ORDER BY id DESC LIMIT 1",
-                (session_id,),
-            ).fetchone()
-            return _format_goal_row(row)
-
-
-def do_state_update(root, args, session_id=""):
-    if not isinstance(args, dict):
-        raise ValueError("arguments must be an object")
-    if "current_step" not in args:
-        raise ValueError("missing required argument: current_step")
-    current_step = args["current_step"]
-    done = args.get("done", [])
-    next_step = args.get("next_step", "")
-    evidence = args.get("evidence", [])
-    unverified = args.get("unverified", [])
-    if not isinstance(current_step, str):
-        raise ValueError("current_step must be a string")
-    if not isinstance(next_step, str):
-        raise ValueError("next_step must be a string")
-    for name, arr in (("done", done), ("evidence", evidence), ("unverified", unverified)):
-        if not isinstance(arr, list) or any(not isinstance(v, str) for v in arr):
-            raise ValueError(name + " must be an array of string")
-
-    ts = iso_now()
-    with file_lock(root):
-        with open_db(root) as conn:
-            goal_id = _active_goal_id(conn, session_id)
-            conn.execute("BEGIN")
-            try:
-                conn.execute(
-                    """
-                    INSERT INTO state_snapshots (goal_id, current_step, done_json, next_step, evidence_json, unverified_json, session_id, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        goal_id,
-                        current_step,
-                        json.dumps(done),
-                        next_step,
-                        json.dumps(evidence),
-                        json.dumps(unverified),
-                        session_id,
-                        ts,
-                    ),
-                )
-                conn.execute("COMMIT")
-            except Exception:
-                conn.execute("ROLLBACK")
-                raise
-            _sync_state_md(conn, root, session_id)
-    return "STATE_UPDATED root=" + root + " session=" + (session_id or "default")
-
-
-def _read_ledger_slice(conn, kind_filter, limit, session_id=""):
-    sess_clause = " AND session_id = ?" if session_id is not None else ""
-    sess_params = (session_id,) if session_id is not None else ()
-    if kind_filter == "decision":
-        total = conn.execute(
-            "SELECT COUNT(*) FROM ledger_entries WHERE kind = 'decision'" + sess_clause,
-            sess_params,
-        ).fetchone()[0]
-        rows = conn.execute(
-            "SELECT * FROM (SELECT * FROM ledger_entries WHERE kind = 'decision'" + sess_clause + " ORDER BY id DESC LIMIT ?) ORDER BY id ASC",
-            sess_params + (limit,),
-        ).fetchall()
-    else:
-        total = conn.execute(
-            "SELECT COUNT(*) FROM ledger_entries WHERE kind != 'decision'" + sess_clause,
-            sess_params,
-        ).fetchone()[0]
-        rows = conn.execute(
-            "SELECT * FROM (SELECT * FROM ledger_entries WHERE kind != 'decision'" + sess_clause + " ORDER BY id DESC LIMIT ?) ORDER BY id ASC",
-            sess_params + (limit,),
-        ).fetchall()
-    if not rows:
-        return "(missing)"
-    body = "\n\n".join(_format_ledger_entry(r) for r in rows)
-    if total > len(rows):
-        header = "(showing latest {shown} of {total} entries; use ledger_query for older history)\n\n".format(
-            shown=len(rows), total=total
-        )
-        return header + body
-    return body
-
-
-def do_context_read(root, args, session_id=""):
-    if args is None:
-        args = {}
-    if not isinstance(args, dict):
-        raise ValueError("arguments must be an object")
-    files = args.get("files", ["all"])
-    limit = args.get("limit", 25)
-    scope = args.get("scope", "session")
-    if not isinstance(files, list):
-        raise ValueError("files must be an array of string")
-    if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
-        raise ValueError("limit must be a positive integer")
-    if scope not in ("session", "project"):
-        raise ValueError("scope must be one of session, project")
-    limit = min(limit, 200)
-    eff_session = session_id if scope == "session" else None
-
-    order_all = ["goal", "state", "decisions", "log", "user", "universal", "evolution", "pending"]
-    valid = order_all + ["summary", "all"]
-    for name in files:
-        if not isinstance(name, str) or name not in valid:
-            raise ValueError("unknown file name: %r. valid names: %s" % (name, ", ".join(valid)))
-    if "all" in files:
-        files = order_all
-
-    with file_lock(root):
-        with open_db(root) as conn:
-            chunks = [
-                "[memory_root: "
-                + root
-                + " | session: "
-                + (session_id or "default")
-                + " | scope: "
-                + scope
-                + "]"
-            ]
-            for name in files:
-                if name == "goal":
-                    if eff_session is not None:
-                        row = conn.execute(
-                            "SELECT * FROM goals WHERE status = 'active' AND session_id = ? ORDER BY id DESC LIMIT 1",
-                            (eff_session,),
-                        ).fetchone()
-                    else:
-                        row = conn.execute(
-                            "SELECT * FROM goals WHERE status = 'active' ORDER BY id DESC LIMIT 1"
-                        ).fetchone()
-                    body = _format_goal_row(row) if row is not None else "(missing)"
-                elif name == "state":
-                    if eff_session is not None:
-                        row = conn.execute(
-                            "SELECT * FROM state_snapshots WHERE session_id = ? ORDER BY id DESC LIMIT 1",
-                            (eff_session,),
-                        ).fetchone()
-                    else:
-                        row = conn.execute(
-                            "SELECT * FROM state_snapshots ORDER BY id DESC LIMIT 1"
-                        ).fetchone()
-                    body = _format_state_row(row)
-                elif name == "decisions":
-                    body = _read_ledger_slice(conn, "decision", limit, session_id=eff_session)
-                elif name == "log":
-                    body = _read_ledger_slice(conn, "log", limit, session_id=eff_session)
-                elif name == "user":
-                    upath = os.path.join(root, "USER.md")
-                    body = read_text(upath) if os.path.exists(upath) else "(missing)"
-                elif name == "universal":
-                    body = _format_universal_context(conn)
-                elif name == "evolution":
-                    if eff_session is not None:
-                        rows = conn.execute(
-                            "SELECT * FROM (SELECT * FROM evolution_entries WHERE session_id = ? ORDER BY id DESC LIMIT ?) ORDER BY id ASC",
-                            (eff_session, limit),
-                        ).fetchall()
-                    else:
-                        rows = conn.execute(
-                            "SELECT * FROM (SELECT * FROM evolution_entries ORDER BY id DESC LIMIT ?) ORDER BY id ASC",
-                            (limit,),
-                        ).fetchall()
-                    if not rows:
-                        body = "(missing)"
-                    else:
-                        lines = []
-                        for r in rows:
-                            tools = json.loads(r["tools_requested_json"])
-                            tools_str = ",".join(tools) if tools else "none"
-                            outcome_str = r["outcome"] if r["outcome"] else "-"
-                            lines.append(
-                                "## {ts} | task: {task} | tools: {tools} | decision: {dec} | reason: {reason} | outcome: {out}".format(
-                                    ts=r["created_at"],
-                                    task=r["task"],
-                                    tools=tools_str,
-                                    dec=r["decision"],
-                                    reason=r["reason"],
-                                    out=outcome_str,
-                                )
-                            )
-                        body = "\n".join(lines)
-                elif name == "pending":
-                    if eff_session is not None:
-                        rows = conn.execute(
-                            "SELECT * FROM pending_items WHERE status = 'open' AND session_id = ? ORDER BY id ASC",
-                            (eff_session,),
-                        ).fetchall()
-                    else:
-                        rows = conn.execute(
-                            "SELECT * FROM pending_items WHERE status = 'open' ORDER BY id ASC"
-                        ).fetchall()
-                    if not rows:
-                        body = "# PENDING (empty)"
-                    else:
-                        body = "\n\n".join(
-                            "### {ts} [{cat}] {q}\nwhy: {why}\ncontext: {ctx}".format(
-                                ts=r["created_at"],
-                                cat=r["category"],
-                                q=r["question"],
-                                why=r["why"],
-                                ctx=r["context"],
-                            )
-                            for r in rows
-                        )
-                elif name == "summary":
-                    body = _build_summary(conn, root, recent_limit=min(limit, 10), session_id=eff_session)
-                else:
-                    body = "(missing)"
-                chunks.append("===== " + name + " =====\n" + body.rstrip())
-            return "\n\n".join(chunks) + "\n"
-
-
-def do_ledger_append(root, args, session_id=""):
-    if not isinstance(args, dict):
-        raise ValueError("arguments must be an object")
-    if "kind" not in args:
-        raise ValueError("missing required argument: kind")
-    if "text" not in args:
-        raise ValueError("missing required argument: text")
-    kind = args["kind"]
-    text = args["text"]
-    evidence = args.get("evidence", "")
-    agent = args.get("agent", "")
-    why = args.get("why", "")
-    status = args.get("status", "ok")
-    tags = args.get("tags", [])
-    parent_id = args.get("parent_id", None)
-
-    if kind not in VALID_KINDS:
-        raise ValueError("kind must be one of " + ", ".join(VALID_KINDS))
-    if not isinstance(text, str) or not text.strip():
-        raise ValueError("text must be a non-empty string")
-    if not isinstance(evidence, str):
-        raise ValueError("evidence must be a string")
-    if not isinstance(agent, str):
-        raise ValueError("agent must be a string")
-    if not isinstance(why, str):
-        raise ValueError("why must be a string")
-    if status not in VALID_STATUSES:
-        raise ValueError("status must be one of " + ", ".join(VALID_STATUSES))
-    if not isinstance(tags, list) or any(not isinstance(t, str) for t in tags):
-        raise ValueError("tags must be an array of string")
-    if parent_id is not None and (not isinstance(parent_id, int) or isinstance(parent_id, bool)):
-        raise ValueError("parent_id must be an integer or null")
-
-    ts = iso_now()
-    with file_lock(root):
-        with open_db(root) as conn:
-            goal_id = _active_goal_id(conn, session_id)
-            if parent_id is not None:
-                exists = conn.execute(
-                    "SELECT 1 FROM ledger_entries WHERE id = ?", (parent_id,)
-                ).fetchone()
-                if exists is None:
-                    raise ValueError("parent_id %d does not exist" % parent_id)
-            conn.execute("BEGIN")
-            try:
-                cur = conn.execute(
-                    """
-                    INSERT INTO ledger_entries
-                        (kind, agent, summary, why, evidence, status, tags_json, goal_id, session_id, parent_entry_id, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        kind,
-                        agent.strip(),
-                        text.strip(),
-                        why.strip(),
-                        evidence.strip(),
-                        status,
-                        json.dumps(tags),
-                        goal_id,
-                        session_id,
-                        parent_id,
-                        ts,
-                    ),
-                )
-                entry_id = cur.lastrowid
-                conn.execute("COMMIT")
-            except Exception:
-                conn.execute("ROLLBACK")
-                raise
-            _sync_ledger_md(conn, root, "decision" if kind == "decision" else "log", session_id)
-    return "APPENDED id={id} kind={kind} status={status} root={root} session={sess}".format(
-        id=entry_id, kind=kind, status=status, root=root, sess=(session_id or "default")
-    )
-
-
-def _fts_query_expr(raw_query):
-    tokens = re.findall(r"[A-Za-z0-9_]+", raw_query)
-    if not tokens:
-        return None
-    return " AND ".join('"' + t + '"' for t in tokens)
-
-
-def do_ledger_query(root, args, session_id=""):
-    if args is None:
-        args = {}
-    if not isinstance(args, dict):
-        raise ValueError("arguments must be an object")
-    query = args.get("query", "")
-    kind = args.get("kind", "")
-    agent = args.get("agent", "")
-    status = args.get("status", "")
-    q_session = args.get("session_id", "")
-    scope = args.get("scope", "session")
-    since = args.get("since", "")
-    limit = args.get("limit", 20)
-
-    for k, val in (("query", query), ("kind", kind), ("agent", agent), ("status", status), ("session_id", q_session), ("since", since)):
-        if not isinstance(val, str):
-            raise ValueError(k + " must be a string")
-    if scope not in ("session", "project"):
-        raise ValueError("scope must be one of session, project")
-    if kind and kind not in VALID_KINDS:
-        raise ValueError("kind must be one of " + ", ".join(VALID_KINDS))
-    if status and status not in VALID_STATUSES:
-        raise ValueError("status must be one of " + ", ".join(VALID_STATUSES))
-    if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
-        raise ValueError("limit must be a positive integer")
-    limit = min(limit, 200)
-
-    where = []
-    params = []
-    use_fts = False
-    fts_expr = _fts_query_expr(query) if query.strip() else None
-
-    if kind:
-        where.append("e.kind = ?")
-        params.append(kind)
-    if agent:
-        where.append("e.agent = ?")
-        params.append(agent)
-    if status:
-        where.append("e.status = ?")
-        params.append(status)
-    if q_session:
-        where.append("e.session_id = ?")
-        params.append(q_session)
-    elif scope == "session":
-        where.append("e.session_id = ?")
-        params.append(session_id)
-    if since:
-        where.append("e.created_at >= ?")
-        params.append(since)
-
-    with file_lock(root):
-        with open_db(root) as conn:
-            rows = []
-            if fts_expr:
-                use_fts = True
-                fts_where = ["ledger_fts MATCH ?"] + where
-                fts_params = [fts_expr] + params + [limit]
-                sql = (
-                    "SELECT e.* FROM ledger_entries e "
-                    "JOIN ledger_fts ON ledger_fts.rowid = e.id "
-                    "WHERE " + " AND ".join(fts_where) + " "
-                    "ORDER BY e.id DESC LIMIT ?"
-                )
-                rows = conn.execute(sql, fts_params).fetchall()
-            if not rows and query.strip():
-                like_val = "%" + query.strip() + "%"
-                like_where = ["(e.summary LIKE ? OR e.why LIKE ? OR e.evidence LIKE ? OR e.agent LIKE ?)"] + where
-                like_params = [like_val, like_val, like_val, like_val] + params + [limit]
-                sql = (
-                    "SELECT e.* FROM ledger_entries e "
-                    "WHERE " + " AND ".join(like_where) + " "
-                    "ORDER BY e.id DESC LIMIT ?"
-                )
-                rows = conn.execute(sql, like_params).fetchall()
-            elif not use_fts:
-                clause = ("WHERE " + " AND ".join(where)) if where else ""
-                sql = "SELECT e.* FROM ledger_entries e " + clause + " ORDER BY e.id DESC LIMIT ?"
-                rows = conn.execute(sql, params + [limit]).fetchall()
-
-    if not rows:
-        return "NO_LEDGER_MATCHES root=" + root
-    ordered = list(reversed(rows))
-    header = "[memory_root: {root} | matches: {cnt}]".format(root=root, cnt=len(ordered))
-    return header + "\n\n" + "\n\n".join(_format_ledger_entry(r) for r in ordered) + "\n"
-
-
-def _build_summary(conn, root, recent_limit=10, session_id=""):
-    if session_id is not None:
-        goal = conn.execute(
-            "SELECT id, user_ask, approved, created_at FROM goals WHERE status = 'active' AND session_id = ? ORDER BY id DESC LIMIT 1",
-            (session_id,),
-        ).fetchone()
-        state = conn.execute(
-            "SELECT current_step, next_step, updated_at FROM state_snapshots WHERE session_id = ? ORDER BY id DESC LIMIT 1",
-            (session_id,),
-        ).fetchone()
-        open_pending = conn.execute(
-            "SELECT COUNT(*) FROM pending_items WHERE status = 'open' AND session_id = ?",
-            (session_id,),
-        ).fetchone()[0]
-        total_entries = conn.execute(
-            "SELECT COUNT(*) FROM ledger_entries WHERE session_id = ?",
-            (session_id,),
-        ).fetchone()[0]
-        by_kind = conn.execute(
-            "SELECT kind, COUNT(*) AS c FROM ledger_entries WHERE session_id = ? GROUP BY kind ORDER BY c DESC",
-            (session_id,),
-        ).fetchall()
-        by_agent = conn.execute(
-            "SELECT COALESCE(NULLIF(agent, ''), 'unknown') AS ag, COUNT(*) AS c FROM ledger_entries WHERE session_id = ? GROUP BY ag ORDER BY c DESC",
-            (session_id,),
-        ).fetchall()
-        recent = conn.execute(
-            "SELECT * FROM (SELECT * FROM ledger_entries WHERE session_id = ? ORDER BY id DESC LIMIT ?) ORDER BY id ASC",
-            (session_id, recent_limit),
-        ).fetchall()
-    else:
-        goal = conn.execute(
-            "SELECT id, user_ask, approved, created_at FROM goals WHERE status = 'active' ORDER BY id DESC LIMIT 1"
-        ).fetchone()
-        state = conn.execute(
-            "SELECT current_step, next_step, updated_at FROM state_snapshots ORDER BY id DESC LIMIT 1"
-        ).fetchone()
-        open_pending = conn.execute(
-            "SELECT COUNT(*) FROM pending_items WHERE status = 'open'"
-        ).fetchone()[0]
-        total_entries = conn.execute("SELECT COUNT(*) FROM ledger_entries").fetchone()[0]
-        by_kind = conn.execute(
-            "SELECT kind, COUNT(*) AS c FROM ledger_entries GROUP BY kind ORDER BY c DESC"
-        ).fetchall()
-        by_agent = conn.execute(
-            "SELECT COALESCE(NULLIF(agent, ''), 'unknown') AS ag, COUNT(*) AS c FROM ledger_entries GROUP BY ag ORDER BY c DESC"
-        ).fetchall()
-        recent = conn.execute(
-            "SELECT * FROM (SELECT * FROM ledger_entries ORDER BY id DESC LIMIT ?) ORDER BY id ASC",
-            (recent_limit,),
-        ).fetchall()
-
-    lines = [
-        "memory_root: " + root,
-        "session: " + (session_id if session_id is not None else "all"),
-        "db_path: " + os.path.join(root, "ledger.db"),
-        "active_goal: " + (
-            "#{id} ({app}) {ask}".format(
-                id=goal["id"], app=goal["approved"], ask=goal["user_ask"].splitlines()[0][:160]
-            )
-            if goal is not None
-            else "NO_GOAL_SET"
-        ),
-        "latest_state: " + (
-            "{step} (updated {ts})".format(step=state["current_step"], ts=state["updated_at"])
-            if state is not None
-            else "NO_STATE"
-        ),
-        "open_pending: " + str(open_pending),
-        "universal_pages: " + str(conn.execute("SELECT COUNT(*) FROM universal_pages").fetchone()[0]),
-        "total_ledger_entries: " + str(total_entries),
-        "by_kind: " + (", ".join("{0}={1}".format(r["kind"], r["c"]) for r in by_kind) or "none"),
-        "by_agent: " + (", ".join("{0}={1}".format(r["ag"], r["c"]) for r in by_agent) or "none"),
-    ]
-    if recent:
-        lines.append("")
-        lines.append("recent_entries:")
-        for r in recent:
-            lines.append(_format_ledger_entry(r))
-    return "\n".join(lines) + "\n"
-
-
-def do_ledger_summary(root, args, session_id=""):
-    if args is None:
-        args = {}
-    if not isinstance(args, dict):
-        raise ValueError("arguments must be an object")
-    recent_limit = args.get("recent_limit", 10)
-    scope = args.get("scope", "session")
-    if not isinstance(recent_limit, int) or isinstance(recent_limit, bool) or recent_limit < 1:
-        raise ValueError("recent_limit must be a positive integer")
-    if scope not in ("session", "project"):
-        raise ValueError("scope must be one of session, project")
-    recent_limit = min(recent_limit, 50)
-    eff_session = session_id if scope == "session" else None
-    with file_lock(root):
-        with open_db(root) as conn:
-            return _build_summary(conn, root, recent_limit=recent_limit, session_id=eff_session)
-
-
-def do_evolution_search(root, args, session_id=""):
-    if not isinstance(args, dict):
-        raise ValueError("arguments must be an object")
-    if "query" not in args:
-        raise ValueError("missing required argument: query")
-    query = args["query"]
-    limit = args.get("limit", 5)
-    scope = args.get("scope", "session")
-    if not isinstance(query, str):
-        raise ValueError("query must be a string")
-    if not isinstance(limit, int) or isinstance(limit, bool):
-        raise ValueError("limit must be an int")
-    if scope not in ("session", "project"):
-        raise ValueError("scope must be one of session, project")
-
-    with file_lock(root):
-        with open_db(root) as conn:
-            if scope == "session":
-                rows = conn.execute(
-                    "SELECT * FROM evolution_entries WHERE session_id = ? ORDER BY id ASC",
-                    (session_id,),
-                ).fetchall()
+            anc = _active_anchor(conn, pid)
+            if anc:
+                sections.append(_format_anchor_block(proj["slug"], anc))
             else:
-                rows = conn.execute("SELECT * FROM evolution_entries ORDER BY id ASC").fetchall()
-    if not rows:
-        return "NO_EVOLUTION_ENTRIES"
+                sections.append(f"[ANCHOR | project={proj['slug']}] None active. Lock one with mem_anchor(op='lock', project='{proj['slug']}', goal=...).")
 
-    qtokens = set(re.findall(r"[a-z0-9]+", query.lower()))
-    scored = []
-    for idx, r in enumerate(rows):
-        tools = json.loads(r["tools_requested_json"])
-        tools_str = ",".join(tools) if tools else "none"
-        outcome_str = r["outcome"] if r["outcome"] else "-"
-        entry = "## {ts} | task: {task} | tools: {tools} | decision: {dec} | reason: {reason} | outcome: {out}".format(
-            ts=r["created_at"],
-            task=r["task"],
-            tools=tools_str,
-            dec=r["decision"],
-            reason=r["reason"],
-            out=outcome_str,
-        )
-        etokens = set(re.findall(r"[a-z0-9]+", entry.lower()))
-        score = len(qtokens & etokens)
-        scored.append((score, idx, entry))
-    scored.sort(key=lambda t: (-t[0], t[1]))
-    top = scored[:limit] if limit >= 0 else []
-    if not top:
-        return "NO_EVOLUTION_ENTRIES"
-    return "\n\n".join(str(score) + " | " + entry for score, _, entry in top)
+            if focus in ("all", "decisions"):
+                rows = conn.execute(
+                    "SELECT id, text, why, pinned FROM entries WHERE project_id=? AND status='active' AND kind='decision' ORDER BY pinned DESC, id DESC LIMIT 6",
+                    (pid,),
+                ).fetchall()
+                if rows:
+                    sections.append("[DECISIONS]\n" + "\n".join(
+                        f"- #{r['id']}{' *' if r['pinned'] else ''} {r['text']}" + (f" (why: {r['why']})" if r["why"] else "")
+                        for r in rows
+                    ))
+            if focus in ("all", "lessons"):
+                rows = conn.execute(
+                    "SELECT id, text, why, pinned FROM entries WHERE project_id=? AND status='active' AND kind='lesson' ORDER BY pinned DESC, id DESC LIMIT 6",
+                    (pid,),
+                ).fetchall()
+                if rows:
+                    sections.append("[LESSONS - DO NOT REPEAT]\n" + "\n".join(
+                        f"- #{r['id']}{' *' if r['pinned'] else ''} {r['text']}" + (f" (fix: {r['why']})" if r["why"] else "")
+                        for r in rows
+                    ))
+            if focus == "all":
+                rows = conn.execute(
+                    "SELECT id, text FROM entries WHERE project_id=? AND status='active' AND kind='blocker' ORDER BY id DESC LIMIT 4",
+                    (pid,),
+                ).fetchall()
+                if rows:
+                    sections.append("[OPEN BLOCKERS]\n" + "\n".join(f"- #{r['id']} {r['text']}" for r in rows))
+                rows = conn.execute(
+                    "SELECT id, text, evidence, verified FROM entries WHERE project_id=? AND status='active' AND kind='progress' ORDER BY id DESC LIMIT 4",
+                    (pid,),
+                ).fetchall()
+                if rows:
+                    sections.append("[RECENT PROGRESS]\n" + "\n".join(
+                        f"- #{r['id']} [{'verified' if r['verified'] else 'unverified'}] {r['text']}"
+                        + (f" ({r['evidence']})" if r["evidence"] else "")
+                        for r in rows
+                    ))
+            if focus in ("all", "facts"):
+                rows = conn.execute(
+                    "SELECT id, slug, text, verified, pinned FROM entries WHERE project_id=? AND status='active' AND kind='fact' ORDER BY pinned DESC, id DESC LIMIT 10",
+                    (pid,),
+                ).fetchall()
+                if rows:
+                    sections.append("[FACTS INDEX]\n" + "\n".join(
+                        f"- #{r['id']}{' *' if r['pinned'] else ''} "
+                        + (f"`{r['slug']}`: " if r["slug"] else "")
+                        + r["text"][:80]
+                        + ("" if r["verified"] else " [unverified]")
+                        for r in rows
+                    ))
+
+            arc_n = conn.execute(
+                "SELECT COUNT(*) AS c FROM entries WHERE project_id=? AND status='archived'", (pid,)
+            ).fetchone()["c"]
+            sess_n = conn.execute(
+                "SELECT COUNT(*) AS c FROM sessions WHERE project_id=?", (pid,)
+            ).fetchone()["c"]
+            meta_line = f"[META] project={proj['slug']} | sessions={sess_n} | archived={arc_n}"
+            if decayed_now:
+                meta_line += f" (just archived {decayed_now} stale)"
+            if arc_n:
+                meta_line += " — use mem_recall(include_archived=true) if needed"
+            sections.append(meta_line)
+
+        if include_universal:
+            sections.append(_format_universal_block(conn))
+
+    text = "\n\n".join(sections)
+    if len(text) > max_chars:
+        text = text[: max_chars - 44].rstrip() + "\n…[truncated; use mem_recall for details]"
+    return text
 
 
-def do_evolution_record(root, args, session_id=""):
-    if not isinstance(args, dict):
-        raise ValueError("arguments must be an object")
-    for k in ("task", "decision", "reason"):
-        if k not in args:
-            raise ValueError("missing required argument: " + k)
-    task = args["task"]
-    decision = args["decision"]
-    reason = args["reason"]
-    tools_requested = args.get("tools_requested", [])
-    outcome = args.get("outcome", "")
-    if not isinstance(task, str):
-        raise ValueError("task must be a string")
-    if decision not in ("allowed", "denied", "mixed", "none"):
-        raise ValueError("decision must be one of allowed, denied, mixed, none")
-    if not isinstance(reason, str):
-        raise ValueError("reason must be a string")
-    if not isinstance(tools_requested, list) or any(not isinstance(t, str) for t in tools_requested):
-        raise ValueError("tools_requested must be an array of string")
-    if not isinstance(outcome, str):
-        raise ValueError("outcome must be a string")
+def do_mem_anchor(db_path, args, session_id=""):
+    project_arg = (args.get("project") or "").strip() if isinstance(args.get("project"), str) else ""
+    if not project_arg:
+        raise ValueError("project is required for mem_anchor (task anchors are strictly per-project, never universal)")
+    project_path = (args.get("project_path") or "").strip() if isinstance(args.get("project_path"), str) else ""
+    op = str(args.get("op") or "").lower()
+    if op not in VALID_OPS:
+        raise ValueError(f"op must be one of {VALID_OPS}")
 
-    ts = iso_now()
-    with file_lock(root):
-        with open_db(root) as conn:
-            conn.execute("BEGIN")
-            try:
+    with _connect(db_path) as conn:
+        proj = _get_or_create_project(conn, project_arg, project_path=project_path, create=(op == "lock"), session_id=session_id)
+        if not proj:
+            raise ValueError(f"Project `{_slugify(project_arg)}` is not registered. Call op='lock' first.")
+        pid = proj["id"]
+        active = _active_anchor(conn, pid)
+        now = _now()
+
+        if op == "lock":
+            goal = _clean(args.get("goal"), MAX_TEXT_LEN, "goal")
+            if not goal:
+                raise ValueError("goal is required for op='lock'")
+            reason = _clean(args.get("reason"), MAX_WHY_LEN, "reason")
+            if active and not reason:
+                raise ValueError(
+                    f"Active anchor #{active['id']} already exists on `{proj['slug']}` ({active['goal'][:80]}). "
+                    "Do not silently overwrite goals! Use op='revise' with reason, op='close' first, or pass explicit reason."
+                )
+            dw = _normalize_items(args.get("done_when"))
+            bounds = _clean_list(args.get("boundaries"), "boundaries")
+            steps = _normalize_items(args.get("steps"))
+            nxt = _clean(args.get("next_action"), 200, "next_action")
+            blockers = _clean_list(args.get("blockers"), "blockers", max_items=8)
+
+            if active:
                 conn.execute(
-                    """
-                    INSERT INTO evolution_entries (task, decision, reason, tools_requested_json, outcome, session_id, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (task, decision, reason, json.dumps(tools_requested), outcome, session_id, ts),
+                    "UPDATE anchors SET status='closed', close_note=?, closed_at=?, updated_at=? WHERE id=?",
+                    (f"replaced: {reason}", now, now, active["id"]),
                 )
-                conn.execute("COMMIT")
-            except Exception:
-                conn.execute("ROLLBACK")
-                raise
-            _sync_evolution_md(conn, root, session_id)
-    return "EVOLUTION_RECORDED root=" + root + " session=" + (session_id or "default")
+                _record_revision(conn, pid, active["id"], "replaced", reason, dict(active), session_id)
 
-
-def do_pending_add(root, args, session_id=""):
-    if not isinstance(args, dict):
-        raise ValueError("arguments must be an object")
-    for k in ("question", "category"):
-        if k not in args:
-            raise ValueError("missing required argument: " + k)
-    question = args["question"]
-    category = args["category"]
-    why = args.get("why", "")
-    context = args.get("context", "")
-    if not isinstance(question, str):
-        raise ValueError("question must be a string")
-    if category not in ("tool-install", "system", "other"):
-        raise ValueError("category must be one of tool-install, system, other")
-    if not isinstance(why, str):
-        raise ValueError("why must be a string")
-    if not isinstance(context, str):
-        raise ValueError("context must be a string")
-
-    ts = iso_now()
-    with file_lock(root):
-        with open_db(root) as conn:
-            conn.execute("BEGIN")
-            try:
-                conn.execute(
-                    """
-                    INSERT INTO pending_items (category, question, why, context, status, session_id, created_at)
-                    VALUES (?, ?, ?, ?, 'open', ?, ?)
-                    """,
-                    (category, question, why, context, session_id, ts),
-                )
-                conn.execute("COMMIT")
-            except Exception:
-                conn.execute("ROLLBACK")
-                raise
-            count = conn.execute(
-                "SELECT COUNT(*) FROM pending_items WHERE status = 'open' AND session_id = ?",
-                (session_id,),
-            ).fetchone()[0]
-            _sync_pending_md(conn, root, session_id)
-    entry = "### {ts} [{cat}] {q}\nwhy: {why}\ncontext: {ctx}\n\ncount: {cnt}".format(
-        ts=ts, cat=category, q=question, why=why, ctx=context, cnt=count
-    )
-    return entry
-
-
-def do_pending_get(root, args, session_id=""):
-    with file_lock(root):
-        with open_db(root) as conn:
-            rows = conn.execute(
-                "SELECT * FROM pending_items WHERE status = 'open' AND session_id = ? ORDER BY id ASC",
-                (session_id,),
-            ).fetchall()
-            if not rows:
-                return "NO_PENDING"
-            blocks = ["# PENDING (open)"]
-            for r in rows:
-                blocks.append(
-                    "### {ts} [{cat}] {q}\nwhy: {why}\ncontext: {ctx}".format(
-                        ts=r["created_at"],
-                        cat=r["category"],
-                        q=r["question"],
-                        why=r["why"],
-                        ctx=r["context"],
-                    )
-                )
-            return "\n\n".join(blocks) + "\n"
-
-
-def do_pending_clear(root, args, session_id=""):
-    if not isinstance(args, dict):
-        raise ValueError("arguments must be an object")
-    if "confirmed_summary" not in args:
-        raise ValueError("missing required argument: confirmed_summary")
-    confirmed_summary = args["confirmed_summary"]
-    if not isinstance(confirmed_summary, str):
-        raise ValueError("confirmed_summary must be a string")
-
-    ts = iso_now()
-    with file_lock(root):
-        sdir = _session_dir(root, session_id)
-        ppath = os.path.join(sdir, "PENDING.md")
-        with open_db(root) as conn:
-            rows = conn.execute(
-                "SELECT * FROM pending_items WHERE status = 'open' AND session_id = ? ORDER BY id ASC",
-                (session_id,),
-            ).fetchall()
-            if rows:
-                prev_blocks = ["# PENDING (open)"]
-                for r in rows:
-                    prev_blocks.append(
-                        "### {ts} [{cat}] {q}\nwhy: {why}\ncontext: {ctx}".format(
-                            ts=r["created_at"],
-                            cat=r["category"],
-                            q=r["question"],
-                            why=r["why"],
-                            ctx=r["context"],
-                        )
-                    )
-                result = "\n\n".join(prev_blocks) + "\n"
-            else:
-                result = "NONE"
-
-            if os.path.exists(ppath) and rows:
-                arch = os.path.join(sdir, "archive", "PENDING-" + compact_now() + ".md")
-                os.replace(ppath, arch)
-
-            goal_id = _active_goal_id(conn, session_id)
-            conn.execute("BEGIN")
-            try:
-                conn.execute(
-                    "UPDATE pending_items SET status = 'cleared', confirmed_summary = ?, cleared_at = ? WHERE status = 'open' AND session_id = ?",
-                    (confirmed_summary, ts, session_id),
-                )
-                conn.execute(
-                    """
-                    INSERT INTO ledger_entries (kind, agent, summary, why, evidence, status, tags_json, goal_id, session_id, created_at)
-                    VALUES ('log', 'pending', ?, '', '', 'info', '["pending"]', ?, ?, ?)
-                    """,
-                    ("cleared after compiled confirmation: " + confirmed_summary, goal_id, session_id, ts),
-                )
-                conn.execute("COMMIT")
-            except Exception:
-                conn.execute("ROLLBACK")
-                raise
-            _sync_pending_md(conn, root, session_id)
-            _sync_ledger_md(conn, root, "log", session_id)
-    return result
-
-
-def do_universal_write(root, args, session_id=""):
-    if not isinstance(args, dict):
-        raise ValueError("arguments must be an object")
-    for k in ("title", "content"):
-        if k not in args:
-            raise ValueError("missing required argument: " + k)
-    title = args["title"]
-    content = args["content"]
-    category = args.get("category", "rules")
-    slug_arg = args.get("slug", "")
-    mode = args.get("mode", "replace")
-    pinned = args.get("pinned", True)
-    agent = args.get("agent", "")
-
-    if not isinstance(title, str) or not title.strip():
-        raise ValueError("title must be a non-empty string")
-    if not isinstance(content, str) or not content.strip():
-        raise ValueError("content must be a non-empty string")
-    if not isinstance(category, str) or not category.strip():
-        raise ValueError("category must be a non-empty string")
-    if not isinstance(slug_arg, str):
-        raise ValueError("slug must be a string")
-    if mode not in ("replace", "append"):
-        raise ValueError("mode must be one of replace, append")
-    if not isinstance(pinned, bool):
-        raise ValueError("pinned must be a boolean")
-    if not isinstance(agent, str):
-        raise ValueError("agent must be a string")
-
-    title = title.strip()
-    category = category.strip()
-    agent = agent.strip()
-    slug = _slugify(slug_arg.strip()) if slug_arg.strip() else _slugify(title)
-    ts = iso_now()
-
-    with file_lock(root):
-        with open_db(root) as conn:
-            existing = conn.execute(
-                "SELECT * FROM universal_pages WHERE slug = ? OR lower(title) = lower(?)",
-                (slug, title),
-            ).fetchone()
-            conn.execute("BEGIN")
-            try:
-                if existing is not None:
-                    slug = existing["slug"]
-                    new_content = (
-                        existing["content"].rstrip() + "\n\n" + content.strip()
-                        if mode == "append" and existing["content"].strip()
-                        else content.strip()
-                    )
-                    conn.execute(
-                        """
-                        UPDATE universal_pages
-                        SET title = ?, category = ?, content = ?, pinned = ?, agent = ?, updated_at = ?
-                        WHERE id = ?
-                        """,
-                        (title, category, new_content, 1 if pinned else 0, agent or existing["agent"], ts, existing["id"]),
-                    )
-                else:
-                    conn.execute(
-                        """
-                        INSERT INTO universal_pages (slug, title, category, content, pinned, agent, created_at, updated_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (slug, title, category, content.strip(), 1 if pinned else 0, agent, ts, ts),
-                    )
-                conn.execute("COMMIT")
-            except Exception:
-                conn.execute("ROLLBACK")
-                raise
-            _sync_universal_md(conn, root, slug=slug)
-    return "UNIVERSAL_PAGE_SAVED slug={slug} title={title} category={cat} mode={mode} pinned={pin} root={root}".format(
-        slug=slug, title=title, cat=category, mode=mode, pin=("true" if pinned else "false"), root=root
-    )
-
-
-def do_universal_read(root, args, session_id=""):
-    if not isinstance(args, dict):
-        raise ValueError("arguments must be an object")
-    key = args.get("title_or_slug", "") or args.get("slug", "") or args.get("title", "")
-    if not isinstance(key, str) or not key.strip():
-        raise ValueError("missing required argument: title_or_slug")
-    key = key.strip()
-    slug_guess = _slugify(key)
-    with file_lock(root):
-        with open_db(root) as conn:
-            row = conn.execute(
-                "SELECT * FROM universal_pages WHERE slug = ? OR slug = ? OR lower(title) = lower(?)",
-                (key, slug_guess, key),
-            ).fetchone()
-            if row is None:
-                return "NO_SUCH_PAGE key=" + key
-            return _format_universal_page(row)
-
-
-def do_universal_list(root, args, session_id=""):
-    if args is None:
-        args = {}
-    if not isinstance(args, dict):
-        raise ValueError("arguments must be an object")
-    category = args.get("category", "")
-    pinned_only = args.get("pinned_only", False)
-    if not isinstance(category, str):
-        raise ValueError("category must be a string")
-    if not isinstance(pinned_only, bool):
-        raise ValueError("pinned_only must be a boolean")
-
-    where = []
-    params = []
-    if category.strip():
-        where.append("category = ?")
-        params.append(category.strip())
-    if pinned_only:
-        where.append("pinned = 1")
-    clause = ("WHERE " + " AND ".join(where)) if where else ""
-
-    with file_lock(root):
-        with open_db(root) as conn:
-            rows = conn.execute(
-                "SELECT slug, title, category, pinned, agent, updated_at, length(content) AS chars "
-                "FROM universal_pages " + clause + " ORDER BY pinned DESC, updated_at DESC, id DESC",
-                params,
-            ).fetchall()
-    if not rows:
-        return "NO_UNIVERSAL_PAGES root=" + root
-    lines = ["[memory_root: {root} | universal_pages: {cnt}]".format(root=root, cnt=len(rows))]
-    for r in rows:
-        pin = "[PINNED] " if r["pinned"] else ""
-        lines.append(
-            "- {pin}{title} (slug={slug}, category={cat}, chars={chars}, updated={upd}, agent={ag})".format(
-                pin=pin,
-                title=r["title"],
-                slug=r["slug"],
-                cat=r["category"],
-                chars=r["chars"],
-                upd=r["updated_at"],
-                ag=r["agent"] or "-",
+            cur = conn.execute(
+                "INSERT INTO anchors (project_id, goal, done_when_json, boundaries_json, steps_json, next_action, blockers_json, "
+                "status, session_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)",
+                (pid, goal, json.dumps(dw), json.dumps(bounds), json.dumps(steps), nxt, json.dumps(blockers), session_id, now, now),
             )
-        )
-    return "\n".join(lines) + "\n"
+            aid = cur.lastrowid
+            _record_revision(conn, pid, aid, "lock", reason or "initial lock", {"goal": goal, "boundaries": bounds, "done_when": dw}, session_id)
+            row = conn.execute("SELECT * FROM anchors WHERE id=?", (aid,)).fetchone()
+            return f"LOCKED #{aid}\n{_format_anchor_block(proj['slug'], row)}\n{_pin_strip(conn, proj)}"
+
+        if not active:
+            raise ValueError(f"No active anchor on `{proj['slug']}`. Call mem_anchor(op='lock', project='{proj['slug']}', goal=...) first.")
+
+        if op == "check":
+            action = _clean(args.get("action"), MAX_TEXT_LEN, "action")
+            if not action:
+                raise ValueError("action is required for op='check'")
+            bounds = json.loads(active["boundaries_json"])
+            dw = json.loads(active["done_when_json"])
+            steps = json.loads(active["steps_json"])
+            act_kw = _keywords(action)
+            hits = []
+            for b in bounds:
+                overlap = sorted(act_kw & _keywords(b))
+                if overlap:
+                    hits.append(f"boundary '{b}' (matched: {', '.join(overlap[:4])})")
+            scope_kw = _keywords(active["goal"] + " " + " ".join(d["text"] for d in dw) + " " + " ".join(s["text"] for s in steps))
+            scope_overlap = sorted(act_kw & scope_kw)
+            remaining = [f"#{d['id']} {d['text']}" for d in dw if d["status"] != "verified"]
+
+            if hits:
+                verdict = "DRIFT_RISK"
+                detail = "Matches boundary rules — STOP and re-check user ask:\n- " + "\n- ".join(hits)
+            elif not scope_overlap:
+                verdict = "OFF_SCOPE_CHECK"
+                detail = "Zero keyword overlap with active goal/steps. Confirm this serves the locked goal."
+            else:
+                verdict = "ON_TRACK"
+                detail = f"Aligned with anchor terms: {', '.join(scope_overlap[:6])}."
+            rem = f"\nRemaining done_when: {'; '.join(remaining)}" if remaining else "\nAll done_when verified."
+            return f"DRIFT_CHECK: {verdict}\n{detail}{rem}\n{_pin_strip(conn, proj)}"
+
+        if op == "checkpoint":
+            warnings = []
+            dw = json.loads(active["done_when_json"])
+            steps = json.loads(active["steps_json"])
+            if args.get("done_when_updates"):
+                dw, w1 = _update_item_list(active["done_when_json"], args["done_when_updates"])
+                warnings.extend(w1)
+            if args.get("step_updates"):
+                steps, w2 = _update_item_list(active["steps_json"], args["step_updates"])
+                warnings.extend(w2)
+            nxt = _clean(args.get("next_action"), 200, "next_action") if "next_action" in args and args["next_action"] is not None else active["next_action"]
+            blockers = _clean_list(args.get("blockers"), "blockers", max_items=8) if "blockers" in args and args["blockers"] is not None else json.loads(active["blockers_json"])
+            conn.execute(
+                "UPDATE anchors SET done_when_json=?, steps_json=?, next_action=?, blockers_json=?, updated_at=? WHERE id=?",
+                (json.dumps(dw), json.dumps(steps), nxt, json.dumps(blockers), now, active["id"]),
+            )
+            msg = f"CHECKPOINT #{active['id']} updated."
+            if warnings:
+                msg += "\nWARNINGS: " + " | ".join(warnings)
+            return msg + "\n" + _pin_strip(conn, proj)
+
+        if op == "revise":
+            reason = _clean(args.get("reason"), MAX_WHY_LEN, "reason")
+            if not reason:
+                raise ValueError("reason is required for op='revise'")
+            goal = _clean(args.get("goal"), MAX_TEXT_LEN, "goal") if args.get("goal") else active["goal"]
+            bounds = _clean_list(args.get("boundaries"), "boundaries") if args.get("boundaries") is not None else json.loads(active["boundaries_json"])
+            dw = _normalize_items(args.get("done_when")) if args.get("done_when") is not None else json.loads(active["done_when_json"])
+            steps = _normalize_items(args.get("steps")) if args.get("steps") is not None else json.loads(active["steps_json"])
+            conn.execute(
+                "UPDATE anchors SET goal=?, boundaries_json=?, done_when_json=?, steps_json=?, updated_at=? WHERE id=?",
+                (goal, json.dumps(bounds), json.dumps(dw), json.dumps(steps), now, active["id"]),
+            )
+            _record_revision(conn, pid, active["id"], "revise", reason, {"goal": goal, "boundaries": bounds, "done_when": dw}, session_id)
+            row = conn.execute("SELECT * FROM anchors WHERE id=?", (active["id"],)).fetchone()
+            return f"REVISED #{active['id']} (reason: {reason})\n{_format_anchor_block(proj['slug'], row)}\n{_pin_strip(conn, proj)}"
+
+        if op == "close":
+            dw = json.loads(active["done_when_json"])
+            unmet = [f"#{d['id']} {d['text']} [{d['status']}]" for d in dw if d["status"] != "verified"]
+            force = bool(args.get("force", False))
+            note = _clean(args.get("reason"), MAX_WHY_LEN, "reason")
+            if unmet and not force:
+                return (
+                    f"CLOSE_BLOCKED #{active['id']}: {len(unmet)} done_when item(s) lack verified evidence:\n- "
+                    + "\n- ".join(unmet)
+                    + "\nVerify with evidence via op='checkpoint', or pass force=true with reason.\n"
+                    + _pin_strip(conn, proj)
+                )
+            if unmet and force and not note:
+                raise ValueError("reason is required when closing with force=true and unverified items")
+            conn.execute(
+                "UPDATE anchors SET status='closed', close_note=?, closed_at=?, updated_at=? WHERE id=?",
+                (note, now, now, active["id"]),
+            )
+            _record_revision(conn, pid, active["id"], "close", note or "completed with verified evidence", {"unmet": unmet}, session_id)
+            return f"CLOSED #{active['id']} on `{proj['slug']}`." + (f" Note: {note}" if note else " All criteria verified.")
 
 
-def do_universal_search(root, args, session_id=""):
-    if not isinstance(args, dict):
-        raise ValueError("arguments must be an object")
-    query = args.get("query", "")
-    category = args.get("category", "")
-    limit = args.get("limit", 10)
-    if not isinstance(query, str) or not query.strip():
-        raise ValueError("query must be a non-empty string")
-    if not isinstance(category, str):
-        raise ValueError("category must be a string")
-    if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
-        raise ValueError("limit must be a positive integer")
-    limit = min(limit, 50)
+def do_mem_record(db_path, args, session_id=""):
+    project_arg = (args.get("project") or "").strip() if isinstance(args.get("project"), str) else ""
+    project_path = (args.get("project_path") or "").strip() if isinstance(args.get("project_path"), str) else ""
+    is_universal = not project_arg
 
-    where = []
-    params = []
-    if category.strip():
-        where.append("p.category = ?")
-        params.append(category.strip())
-    fts_expr = _fts_query_expr(query)
+    with _connect(db_path) as conn:
+        # Explicit universal slot extension (requires user approval!)
+        if args.get("extend_slots") is not None:
+            if not is_universal:
+                raise ValueError("extend_slots applies only to universal memory (omit project)")
+            add = int(args["extend_slots"])
+            if add <= 0:
+                raise ValueError("extend_slots must be a positive integer")
+            if not bool(args.get("user_approved", False)):
+                raise ValueError("Extending universal memory slots requires explicit user_approved=true after asking the user.")
+            cur_lim = _get_slot_limit(conn)
+            new_lim = _set_slot_limit(conn, cur_lim + add)
+            if not args.get("text"):
+                return f"UNIVERSAL_SLOTS_EXTENDED: {cur_lim} -> {new_lim}"
 
-    with file_lock(root):
-        with open_db(root) as conn:
-            rows = []
-            if fts_expr:
-                fts_where = ["universal_pages_fts MATCH ?"] + where
-                rows = conn.execute(
-                    "SELECT p.* FROM universal_pages p "
-                    "JOIN universal_pages_fts ON universal_pages_fts.rowid = p.id "
-                    "WHERE " + " AND ".join(fts_where) + " "
-                    "ORDER BY p.pinned DESC, p.updated_at DESC LIMIT ?",
-                    [fts_expr] + params + [limit],
-                ).fetchall()
-            if not rows:
-                like_val = "%" + query.strip() + "%"
-                like_where = ["(p.title LIKE ? OR p.category LIKE ? OR p.content LIKE ?)"] + where
-                rows = conn.execute(
-                    "SELECT p.* FROM universal_pages p "
-                    "WHERE " + " AND ".join(like_where) + " "
-                    "ORDER BY p.pinned DESC, p.updated_at DESC LIMIT ?",
-                    [like_val, like_val, like_val] + params + [limit],
-                ).fetchall()
-    if not rows:
-        return "NO_UNIVERSAL_MATCHES root=" + root
-    return "\n\n---\n\n".join(_format_universal_page(r).rstrip() for r in rows) + "\n"
+        kind = str(args.get("kind") or "").lower()
+        allowed = UNIVERSAL_KINDS if is_universal else PROJECT_KINDS
+        if kind not in allowed:
+            space = "universal" if is_universal else f"project `{_slugify(project_arg)}`"
+            raise ValueError(f"kind {kind!r} invalid for {space}; allowed: {allowed}")
 
+        text = _clean(args.get("text"), MAX_TEXT_LEN, "text")
+        if not text:
+            raise ValueError("text is required")
+        why = _clean(args.get("why"), MAX_WHY_LEN, "why")
+        evidence = _clean(args.get("evidence"), MAX_EVIDENCE_LEN, "evidence")
+        slug = _slugify(args.get("key") or "")
+        supersedes_id = int(args["supersedes"]) if args.get("supersedes") is not None else None
+        pinned = 1 if bool(args.get("pinned", False)) else 0
+        importance = int(args.get("importance") or DEFAULT_IMPORTANCE.get(kind, 2))
+        if importance not in (1, 2, 3):
+            raise ValueError("importance must be 1, 2, or 3")
 
-def do_universal_delete(root, args, session_id=""):
-    if not isinstance(args, dict):
-        raise ValueError("arguments must be an object")
-    key = args.get("title_or_slug", "") or args.get("slug", "") or args.get("title", "")
-    if not isinstance(key, str) or not key.strip():
-        raise ValueError("missing required argument: title_or_slug")
-    key = key.strip()
-    slug_guess = _slugify(key)
+        verified = 1 if evidence else 0
+        warn = " [WARNING: marked unverified — attach evidence to verify]" if (kind == "progress" and not verified) else ""
+        now = _now()
 
-    with file_lock(root):
-        udir = _universal_dir(root)
-        with open_db(root) as conn:
-            row = conn.execute(
-                "SELECT * FROM universal_pages WHERE slug = ? OR slug = ? OR lower(title) = lower(?)",
-                (key, slug_guess, key),
+        if is_universal:
+            _register_session(conn, session_id, None)
+            proj = None
+            pid = None
+            aid = None
+            dup = conn.execute(
+                "SELECT id FROM entries WHERE project_id IS NULL AND status='active' AND kind=? AND lower(text)=lower(?) LIMIT 1",
+                (kind, text),
             ).fetchone()
-            if row is None:
-                return "NO_SUCH_PAGE key=" + key
-            slug = row["slug"]
-            md_path = os.path.join(udir, slug + ".md")
-            if os.path.exists(md_path):
-                arch = os.path.join(udir, "archive", slug + "-" + compact_now() + ".md")
-                os.replace(md_path, arch)
-            conn.execute("BEGIN")
-            try:
-                conn.execute("DELETE FROM universal_pages WHERE id = ?", (row["id"],))
-                conn.execute("COMMIT")
-            except Exception:
-                conn.execute("ROLLBACK")
-                raise
-            _sync_universal_md(conn, root)
-    return "UNIVERSAL_PAGE_DELETED slug={slug} root={root}".format(slug=slug, root=root)
+            if dup and not supersedes_id:
+                return f"EXISTS u#{dup['id']} (universal/{kind}): {text}\n{_pin_strip(conn, None)}"
+
+            sup_ids = []
+            if supersedes_id:
+                r = conn.execute("SELECT id FROM entries WHERE id=? AND project_id IS NULL AND status='active'", (supersedes_id,)).fetchone()
+                if not r:
+                    raise ValueError(f"universal entry u#{supersedes_id} not found or not active")
+                sup_ids.append(supersedes_id)
+            if slug:
+                for r in conn.execute("SELECT id FROM entries WHERE project_id IS NULL AND slug=? AND status='active'", (slug,)).fetchall():
+                    if r["id"] not in sup_ids:
+                        sup_ids.append(r["id"])
+
+            # Hard slot limit guard (replacing/superseding does NOT increase slot usage)
+            used = conn.execute("SELECT COUNT(*) AS c FROM entries WHERE project_id IS NULL AND status='active'").fetchone()["c"]
+            limit = _get_slot_limit(conn)
+            if used - len(sup_ids) >= limit:
+                raise ValueError(
+                    f"Universal memory is FULL ({used}/{limit} slots). "
+                    "Replace an old note using supersedes=<id> or reuse its key, OR ask the user for permission and pass extend_slots=N, user_approved=true."
+                )
+        else:
+            proj = _get_or_create_project(conn, project_arg, project_path=project_path, create=True, session_id=session_id)
+            pid = proj["id"]
+            anc = _active_anchor(conn, pid)
+            aid = anc["id"] if anc else None
+            dup = conn.execute(
+                "SELECT id FROM entries WHERE project_id=? AND status='active' AND kind=? AND lower(text)=lower(?) LIMIT 1",
+                (pid, kind, text),
+            ).fetchone()
+            if dup and not supersedes_id:
+                return f"EXISTS #{dup['id']} ({proj['slug']}/{kind}): {text}\n{_pin_strip(conn, proj)}"
+
+            sup_ids = []
+            if supersedes_id:
+                r = conn.execute("SELECT id FROM entries WHERE id=? AND project_id=? AND status='active'", (supersedes_id, pid)).fetchone()
+                if not r:
+                    raise ValueError(f"project entry #{supersedes_id} not found or not active on `{proj['slug']}`")
+                sup_ids.append(supersedes_id)
+            if slug and kind == "fact":
+                for r in conn.execute(
+                    "SELECT id FROM entries WHERE project_id=? AND slug=? AND kind='fact' AND status='active'", (pid, slug)
+                ).fetchall():
+                    if r["id"] not in sup_ids:
+                        sup_ids.append(r["id"])
+
+        for oid in sup_ids:
+            conn.execute("UPDATE entries SET status='superseded' WHERE id=?", (oid,))
+
+        cur = conn.execute(
+            "INSERT INTO entries (project_id, anchor_id, kind, slug, text, why, evidence, verified, importance, pinned, "
+            "status, supersedes_id, session_id, access_count, created_at, last_accessed_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, 0, ?, ?)",
+            (pid, aid, kind, slug, text, why, evidence, verified, importance, pinned,
+             sup_ids[0] if sup_ids else None, session_id, now, now),
+        )
+        eid = cur.lastrowid
+
+        decayed_n = _decay_project(conn, pid) if pid is not None else 0
+        tag = f"u#{eid}" if is_universal else f"#{eid}"
+        scope_label = "universal" if is_universal else proj["slug"]
+        sup_note = f" (superseded: {', '.join(('u#' if is_universal else '#')+str(i) for i in sup_ids)})" if sup_ids else ""
+        dec_note = f" [archived {decayed_n} stale]" if decayed_n else ""
+        return f"SAVED {tag} ({scope_label}/{kind}{' `' + slug + '`' if slug else ''}){sup_note}{dec_note}{warn}\n{_pin_strip(conn, proj)}"
 
 
-SCOPE_PROP = {
-    "type": "string",
-    "enum": ["session", "project"],
-    "default": "session",
-    "description": "Defaults to 'session' (isolated to the current session + its subagents). Pass 'project' only when explicitly searching across all sessions.",
-}
+def do_mem_recall(db_path, args, session_id=""):
+    project_arg = (args.get("project") or "").strip() if isinstance(args.get("project"), str) else ""
+    query = _clean(args.get("query"), 160, "query")
+    key = _clean(args.get("key"), 64, "key")
+    kind = str(args.get("kind") or "").lower()
+    if kind and kind not in ALL_KINDS:
+        raise ValueError(f"kind must be one of {ALL_KINDS}")
+    include_archived = bool(args.get("include_archived", False))
+    include_superseded = bool(args.get("include_superseded", False))
+    limit = max(1, min(20, int(args.get("limit") or 8)))
 
-PROJECT_DIR_PROP = {
-    "type": "string",
-    "description": "Active project working directory path (stores team memory & SQLite ledger in <project_dir>/.memory/ledger.db). Always pass this so each project has its own isolated ledger.",
-}
+    statuses = ["active"]
+    if include_archived:
+        statuses.append("archived")
+    if include_superseded:
+        statuses.append("superseded")
+
+    with _connect(db_path) as conn:
+        if project_arg:
+            proj = _get_or_create_project(conn, project_arg, create=False, session_id=session_id)
+            if not proj:
+                return f"RECALL: project `{_slugify(project_arg)}` not registered."
+            pid = proj["id"]
+            scope_clause = "e.project_id = ?"
+            scope_params = [pid]
+            tag_prefix = "#"
+        else:
+            _register_session(conn, session_id, None)
+            pid = None
+            scope_clause = "e.project_id IS NULL"
+            scope_params = []
+            tag_prefix = "u#"
+
+        clauses = [scope_clause, f"e.status IN ({','.join('?' for _ in statuses)})"]
+        params = list(scope_params) + statuses
+        if kind:
+            clauses.append("e.kind = ?")
+            params.append(kind)
+        if key:
+            clauses.append("e.slug = ?")
+            params.append(_slugify(key))
+
+        rows = []
+        if query:
+            fts_q = _fts_safe_query(query)
+            if fts_q:
+                sql = (
+                    f"SELECT e.* FROM entries_fts f JOIN entries e ON e.id = f.rowid "
+                    f"WHERE entries_fts MATCH ? AND {' AND '.join(clauses)} "
+                    f"ORDER BY bm25(entries_fts), e.id DESC LIMIT ?"
+                )
+                try:
+                    rows = conn.execute(sql, [fts_q] + params + [limit]).fetchall()
+                except sqlite3.OperationalError:
+                    rows = []
+            if not rows:
+                like = f"%{query.strip()}%"
+                where_s = " AND ".join(clauses + ["(e.text LIKE ? OR e.why LIKE ? OR e.evidence LIKE ? OR e.slug LIKE ?)"])
+                sql = f"SELECT e.* FROM entries e WHERE {where_s} ORDER BY e.id DESC LIMIT ?"
+                rows = conn.execute(sql, params + [like, like, like, like, limit]).fetchall()
+        else:
+            sql = f"SELECT e.* FROM entries e WHERE {' AND '.join(clauses)} ORDER BY e.id DESC LIMIT ?"
+            rows = conn.execute(sql, params + [limit]).fetchall()
+
+        if not rows:
+            return "RECALL: no matching entries."
+
+        # Spaced-repetition reinforcement: boost recalled active entries
+        now = _now()
+        out = []
+        for r in rows:
+            if r["status"] == "active":
+                conn.execute(
+                    "UPDATE entries SET access_count=access_count+1, last_accessed_at=? WHERE id=?",
+                    (now, r["id"]),
+                )
+            st = "" if r["status"] == "active" else f" [{r['status'].upper()}]"
+            uv = "" if r["verified"] or r["kind"] not in ("fact", "progress") else " [unverified]"
+            slug = f"`{r['slug']}`: " if r["slug"] else ""
+            why = f" | why: {r['why']}" if r["why"] else ""
+            ev = f" | ev: {r['evidence']}" if r["evidence"] else ""
+            pin = " *" if r["pinned"] else ""
+            out.append(f"- {tag_prefix}{r['id']} [{r['kind']}]{st}{uv}{pin} {slug}{r['text']}{why}{ev}")
+        return "RECALL:\n" + "\n".join(out)
+
 
 TOOLS = [
     {
-        "name": "goal_set",
-        "description": "Set the active project goal in SQLite ledger + GOAL.md, archiving any prior active goal.",
+        "name": "mem_boot",
+        "description": "Load compact memory snapshot in 1 call. Pass `project` for that project's anchor/ledger (runs decay sweep); omit `project` for slot-limited universal user memory (likes/dislikes/behavior). focus='projects' lists registered projects.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "user_ask": {"type": "string"},
-                "expansion": {"type": "string"},
+                "project": {"type": "string", "description": "Project name/slug. Omit for universal user memory."},
+                "project_path": {"type": "string"},
+                "focus": {"type": "string", "enum": ["all", "decisions", "lessons", "facts", "history", "projects"]},
+                "include_universal": {"type": "boolean", "description": "Also append universal user notes when booting a project."},
+                "max_chars": {"type": "integer", "description": "Hard cap (600-8000, default 2400)."},
+            },
+        },
+    },
+    {
+        "name": "mem_anchor",
+        "description": "Project-only goal anchor & drift guard. Registers project+session. ops: lock, check (drift vs boundaries/goal), checkpoint (requires evidence to verify), revise (needs reason), close (blocks unverified).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string"},
+                "project_path": {"type": "string"},
+                "op": {"type": "string", "enum": list(VALID_OPS)},
+                "goal": {"type": "string"},
                 "boundaries": {"type": "array", "items": {"type": "string"}},
-                "approved": {"type": "string", "enum": ["pending", "yes", "no"], "default": "pending"},
-                "project_dir": PROJECT_DIR_PROP,
-            },
-            "required": ["user_ask", "expansion", "boundaries"],
-        },
-    },
-    {
-        "name": "goal_get",
-        "description": "Get the active project's GOAL or NO_GOAL_SET.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {"project_dir": PROJECT_DIR_PROP},
-        },
-    },
-    {
-        "name": "state_update",
-        "description": "Record a new state checkpoint in SQLite ledger and sync STATE.md.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "current_step": {"type": "string"},
-                "done": {"type": "array", "items": {"type": "string"}, "default": []},
-                "next_step": {"type": "string", "default": ""},
-                "evidence": {"type": "array", "items": {"type": "string"}, "default": []},
-                "unverified": {"type": "array", "items": {"type": "string"}, "default": []},
-                "project_dir": PROJECT_DIR_PROP,
-            },
-            "required": ["current_step"],
-        },
-    },
-    {
-        "name": "context_read",
-        "description": "Read project memory sections (goal, state, decisions, log, user, universal, evolution, pending, summary, all).",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "files": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "default": ["all"],
-                },
-                "limit": {"type": "integer", "default": 25},
-                "scope": SCOPE_PROP,
-                "project_dir": PROJECT_DIR_PROP,
-            },
-        },
-    },
-    {
-        "name": "ledger_append",
-        "description": "Append a structured entry to the project's SQLite ledger (and sync LOG.md or DECISIONS.md).",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "kind": {"type": "string", "enum": list(VALID_KINDS)},
-                "text": {"type": "string", "description": "Concise one-line summary of action/decision and result."},
-                "evidence": {"type": "string", "default": "", "description": "Observed command output, file:line, URL, or hash."},
-                "agent": {"type": "string", "default": "", "description": "Role name of the calling agent (e.g. orchestrator, coder, researcher)."},
-                "why": {"type": "string", "default": "", "description": "Rationale (recommended for kind=decision or handoff)."},
-                "status": {"type": "string", "enum": list(VALID_STATUSES), "default": "ok"},
-                "tags": {"type": "array", "items": {"type": "string"}, "default": []},
-                "parent_id": {"type": ["integer", "null"], "default": None},
-                "project_dir": PROJECT_DIR_PROP,
-            },
-            "required": ["kind", "text"],
-        },
-    },
-    {
-        "name": "ledger_query",
-        "description": "Search and filter the project's SQLite ledger using FTS5 and structured filters.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "query": {"type": "string", "default": ""},
-                "kind": {"type": "string", "enum": list(VALID_KINDS)},
-                "agent": {"type": "string", "default": ""},
-                "status": {"type": "string", "enum": list(VALID_STATUSES)},
-                "session_id": {"type": "string", "default": ""},
-                "since": {"type": "string", "default": ""},
-                "limit": {"type": "integer", "default": 20},
-                "scope": SCOPE_PROP,
-                "project_dir": PROJECT_DIR_PROP,
-            },
-        },
-    },
-    {
-        "name": "ledger_summary",
-        "description": "Get a compact SQLite summary of the project's goal, state, ledger counts, and recent entries.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "recent_limit": {"type": "integer", "default": 10},
-                "scope": SCOPE_PROP,
-                "project_dir": PROJECT_DIR_PROP,
-            },
-        },
-    },
-    {
-        "name": "evolution_search",
-        "description": "Search evolution precedents by token overlap.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "query": {"type": "string"},
-                "limit": {"type": "integer", "default": 5},
-                "scope": SCOPE_PROP,
-                "project_dir": PROJECT_DIR_PROP,
-            },
-            "required": ["query"],
-        },
-    },
-    {
-        "name": "evolution_record",
-        "description": "Record a precedent-worthy outcome in SQLite + EVOLUTION.md.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "task": {"type": "string"},
-                "decision": {"type": "string", "enum": ["allowed", "denied", "mixed", "none"]},
+                "done_when": {"type": "array", "items": {"type": "string"}},
+                "steps": {"type": "array", "items": {"type": "string"}},
+                "action": {"type": "string"},
+                "next_action": {"type": "string"},
+                "blockers": {"type": "array", "items": {"type": "string"}},
+                "done_when_updates": {"type": "array", "items": {"type": "object", "properties": {"id": {"type": "integer"}, "status": {"type": "string"}, "evidence": {"type": "string"}}}},
+                "step_updates": {"type": "array", "items": {"type": "object", "properties": {"id": {"type": "integer"}, "status": {"type": "string"}, "evidence": {"type": "string"}}}},
                 "reason": {"type": "string"},
-                "tools_requested": {"type": "array", "items": {"type": "string"}, "default": []},
-                "outcome": {"type": "string", "default": ""},
-                "project_dir": PROJECT_DIR_PROP,
+                "force": {"type": "boolean"},
             },
-            "required": ["task", "decision", "reason"],
+            "required": ["project", "op"],
         },
     },
     {
-        "name": "pending_add",
-        "description": "Add an open authorization/system question to SQLite + PENDING.md.",
+        "name": "mem_record",
+        "description": "Append one concise memory entry. With `project`: saves to project ledger & runs decay->archive (kinds: decision/lesson/fact/blocker/progress). Without `project`: saves to slot-limited universal user memory (kinds: like/dislike/behavior/fact/lesson/decision); extend slots only with extend_slots + user_approved=true.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "question": {"type": "string"},
-                "category": {"type": "string", "enum": ["tool-install", "system", "other"]},
-                "why": {"type": "string", "default": ""},
-                "context": {"type": "string", "default": ""},
-                "project_dir": PROJECT_DIR_PROP,
-            },
-            "required": ["question", "category"],
-        },
-    },
-    {
-        "name": "pending_get",
-        "description": "Get open pending items or NO_PENDING.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {"project_dir": PROJECT_DIR_PROP},
-        },
-    },
-    {
-        "name": "pending_clear",
-        "description": "Mark open pending items cleared, archive PENDING.md, and log clearance.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "confirmed_summary": {"type": "string"},
-                "project_dir": PROJECT_DIR_PROP,
-            },
-            "required": ["confirmed_summary"],
-        },
-    },
-    {
-        "name": "universal_write",
-        "description": "Create or update a titled page in the persistent universal ledger (shared across all sessions for rules, constraints, conventions, and architecture).",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "title": {"type": "string", "description": "Human-readable page title (e.g. 'Coding Rules', 'Build Constraints')."},
-                "content": {"type": "string", "description": "Markdown body containing rules, constraints, or guidelines."},
-                "category": {"type": "string", "default": "rules", "description": "Page category (e.g. rules, constraints, architecture, workflow, conventions)."},
-                "slug": {"type": "string", "default": "", "description": "Optional URL-safe identifier; auto-derived from title if omitted."},
-                "mode": {"type": "string", "enum": ["replace", "append"], "default": "replace"},
-                "pinned": {"type": "boolean", "default": True, "description": "If true, page is automatically included in context_read(files=['universal'|'all'])."},
-                "agent": {"type": "string", "default": "", "description": "Role name of the calling agent."},
-                "project_dir": PROJECT_DIR_PROP,
-            },
-            "required": ["title", "content"],
-        },
-    },
-    {
-        "name": "universal_read",
-        "description": "Read a specific universal ledger page by title or slug.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "title_or_slug": {"type": "string"},
-                "project_dir": PROJECT_DIR_PROP,
-            },
-            "required": ["title_or_slug"],
-        },
-    },
-    {
-        "name": "universal_list",
-        "description": "List all titled pages in the persistent universal ledger.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "category": {"type": "string", "default": ""},
-                "pinned_only": {"type": "boolean", "default": False},
-                "project_dir": PROJECT_DIR_PROP,
+                "project": {"type": "string"},
+                "project_path": {"type": "string"},
+                "kind": {"type": "string", "enum": list(ALL_KINDS)},
+                "text": {"type": "string"},
+                "why": {"type": "string"},
+                "evidence": {"type": "string"},
+                "key": {"type": "string"},
+                "supersedes": {"type": "integer"},
+                "importance": {"type": "integer", "enum": [1, 2, 3]},
+                "pinned": {"type": "boolean"},
+                "extend_slots": {"type": "integer"},
+                "user_approved": {"type": "boolean"},
             },
         },
     },
     {
-        "name": "universal_search",
-        "description": "Search across all universal ledger pages by keyword (FTS5 + substring fallback).",
+        "name": "mem_recall",
+        "description": "Deterministic keyword (FTS5) or key lookup with spaced-repetition boost on active hits. Pass `project` for project space (set include_archived=true to search decayed archive); omit `project` for universal space.",
         "inputSchema": {
             "type": "object",
             "properties": {
+                "project": {"type": "string"},
                 "query": {"type": "string"},
-                "category": {"type": "string", "default": ""},
-                "limit": {"type": "integer", "default": 10},
-                "project_dir": PROJECT_DIR_PROP,
+                "key": {"type": "string"},
+                "kind": {"type": "string", "enum": list(ALL_KINDS)},
+                "include_archived": {"type": "boolean"},
+                "include_superseded": {"type": "boolean"},
+                "limit": {"type": "integer"},
             },
-            "required": ["query"],
-        },
-    },
-    {
-        "name": "universal_delete",
-        "description": "Archive and delete a universal ledger page by title or slug.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "title_or_slug": {"type": "string"},
-                "project_dir": PROJECT_DIR_PROP,
-            },
-            "required": ["title_or_slug"],
         },
     },
 ]
 
 HANDLERS = {
-    "goal_set": do_goal_set,
-    "goal_get": do_goal_get,
-    "state_update": do_state_update,
-    "context_read": do_context_read,
-    "ledger_append": do_ledger_append,
-    "ledger_query": do_ledger_query,
-    "ledger_summary": do_ledger_summary,
-    "evolution_search": do_evolution_search,
-    "evolution_record": do_evolution_record,
-    "pending_add": do_pending_add,
-    "pending_get": do_pending_get,
-    "pending_clear": do_pending_clear,
-    "universal_write": do_universal_write,
-    "universal_read": do_universal_read,
-    "universal_list": do_universal_list,
-    "universal_search": do_universal_search,
-    "universal_delete": do_universal_delete,
+    "mem_boot": do_mem_boot,
+    "mem_anchor": do_mem_anchor,
+    "mem_record": do_mem_record,
+    "mem_recall": do_mem_recall,
 }
 
 
-def handle_message(msg, cli_root=None):
-    method = msg.get("method") if isinstance(msg, dict) else None
-    has_id = isinstance(msg, dict) and "id" in msg
-    req_id = msg.get("id") if isinstance(msg, dict) else None
-    if not isinstance(msg, dict) or not isinstance(method, str):
-        if has_id:
-            return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32600, "message": "Invalid Request"}}
+def handle_message(msg, cli_db=None):
+    if not isinstance(msg, dict) or not isinstance(msg.get("method"), str):
+        if isinstance(msg, dict) and "id" in msg:
+            return {"jsonrpc": "2.0", "id": msg.get("id"), "error": {"code": -32600, "message": "Invalid Request"}}
         return None
+    method = msg["method"]
+    req_id = msg.get("id")
+    has_id = "id" in msg
     if method.startswith("notifications/"):
         return None
     if method == "initialize":
         params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
-        pv = params.get("protocolVersion") if isinstance(params, dict) else None
-        if not isinstance(pv, str):
-            pv = "2024-11-05"
+        pv = params.get("protocolVersion") if isinstance(params.get("protocolVersion"), str) else "2024-11-05"
         return {
             "jsonrpc": "2.0",
             "id": req_id,
             "result": {
                 "protocolVersion": pv,
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "memory", "version": "2.0.0"},
+                "serverInfo": {"name": "memory", "version": "4.0.0"},
             },
         }
     if method == "ping":
@@ -2153,31 +1175,21 @@ def handle_message(msg, cli_root=None):
         return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}}
     if method == "tools/call":
         params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
-        if not isinstance(params, dict):
-            params = {}
         name = params.get("name")
-        arguments = params.get("arguments", {})
-        if arguments is None:
-            arguments = {}
+        arguments = params.get("arguments") or {}
         try:
             if name not in HANDLERS:
-                raise ValueError("unknown tool: %r" % (name,))
-            eff_root = resolve_memory_root(arguments, cli_root=cli_root)
-            meta = params.get("_meta") if isinstance(params, dict) else None
-            raw_sid = meta.get("opencode/session-id") if isinstance(meta, dict) else ""
-            if not isinstance(raw_sid, str):
-                raw_sid = ""
-            sid = resolve_root_session_id(raw_sid)
-            text = HANDLERS[name](eff_root, arguments, session_id=sid)
-            if not isinstance(text, str):
-                text = str(text)
+                raise ValueError(f"unknown tool: {name!r}")
+            db_path = resolve_db_path(cli_db=cli_db)
+            meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
+            sid = str(meta.get("opencode/session-id") or "")
+            text = HANDLERS[name](db_path, arguments, session_id=sid)
             return {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": text}]}}
-        except Exception as e:
-            emsg = str(e) if str(e) else repr(e)
+        except Exception as exc:
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
-                "result": {"content": [{"type": "text", "text": "Error: " + emsg}], "isError": True},
+                "result": {"content": [{"type": "text", "text": f"Error: {exc}"}], "isError": True},
             }
     if not has_id:
         return None
@@ -2185,36 +1197,22 @@ def handle_message(msg, cli_root=None):
 
 
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--root", default=None, help="Optional fallback .memory root if project_dir is omitted")
+    parser = argparse.ArgumentParser(description="Global Anchor Memory v4 stdio MCP server")
+    parser.add_argument("--db", default=None, help="Optional path to global memory.db")
     args = parser.parse_args()
-    cli_root = args.root
-    stdin = sys.stdin
-    stdout = sys.stdout
-    while True:
-        line = stdin.readline()
-        if line == "":
-            break
-        if line.strip() == "":
+    for line in sys.stdin:
+        if not line.strip():
             continue
         try:
             msg = json.loads(line)
         except Exception:
-            resp = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}
-            stdout.write(json.dumps(resp) + "\n")
-            stdout.flush()
+            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}) + "\n")
+            sys.stdout.flush()
             continue
-        try:
-            resp = handle_message(msg, cli_root=cli_root)
-        except Exception as e:
-            rid = msg.get("id") if isinstance(msg, dict) and "id" in msg else None
-            if rid is None and not (isinstance(msg, dict) and "id" in msg):
-                continue
-            resp = {"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": "Internal error: " + str(e)}}
-        if resp is None:
-            continue
-        stdout.write(json.dumps(resp) + "\n")
-        stdout.flush()
+        resp = handle_message(msg, cli_db=args.db)
+        if resp is not None:
+            sys.stdout.write(json.dumps(resp) + "\n")
+            sys.stdout.flush()
 
 
 if __name__ == "__main__":
