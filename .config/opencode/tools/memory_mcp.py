@@ -443,20 +443,33 @@ def _normalize_items(items, key="text"):
     return out
 
 
+_STATUS_ALIASES = {
+    "done": "verified",
+    "complete": "verified",
+    "completed": "verified",
+    "passed": "verified",
+}
+
+
 def _update_item_list(raw_json, updates, key="text"):
     items = json.loads(raw_json)
     warnings = []
+    allowed_keys = {"id", "status", "evidence", key}
     by_id = {int(it["id"]): it for it in items}
     for upd in updates or []:
         if not isinstance(upd, dict):
             continue
+        unknown = sorted(set(upd.keys()) - allowed_keys)
+        if unknown:
+            raise ValueError(f"unknown update field(s) {unknown}; allowed: {sorted(allowed_keys)}")
         uid = upd.get("id")
         if uid is None or int(uid) not in by_id:
             warnings.append(f"unknown item id: {uid}")
             continue
         item = by_id[int(uid)]
         if "status" in upd and upd["status"] is not None:
-            st = str(upd["status"]).lower()
+            st = str(upd["status"]).strip().lower()
+            st = _STATUS_ALIASES.get(st, st)
             if st not in VALID_STEP_STATUSES:
                 raise ValueError(f"invalid status {st!r}; expected one of {VALID_STEP_STATUSES}")
             ev = _clean(upd.get("evidence"), MAX_EVIDENCE_LEN, "evidence") if "evidence" in upd else item.get("evidence", "")
