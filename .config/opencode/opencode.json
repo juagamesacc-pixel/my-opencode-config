@@ -1,41 +1,95 @@
 {
   "$schema": "https://opencode.ai/config.json",
   "default_agent": "prime",
-  "model": "opencode/muse-ember-1.1-free",
+  "model": "nara/glm-5.3-flash-free",
+  "provider": {
+    "nara": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "byNara",
+      "options": {
+        "baseURL": "https://router.bynara.id/v1",
+        "apiKey": "sk-nry-F8mYEzJmdz9gM2kK_MbzGABYKmOjnjO2O9kZ79gw_C4"
+      }
+    }
+  },
   "agent": {
-    "build": { "disable": true },
-    "plan": { "disable": true },
-    "general": { "disable": true },
-    "explore": { "disable": true }
+    "build": {
+      "disable": true
+    },
+    "plan": {
+      "disable": true
+    },
+    "general": {
+      "disable": true
+    },
+    "explore": {
+      "disable": true
+    }
   },
   "mcp": {
-    "memory": {
-      "type": "local",
-      "command": [
-        "python3",
-        "/content/oc/config/.config/opencode/tools/memory_mcp.py"
-      ],
-      "enabled": true,
-      "timeout": 10000
+    "servers": {
+      "WBEditor": {
+        "type": "remote",
+        "url": "http://127.0.0.1:8765/mcp"
+      },
+      "colab": {
+        "type": "remote",
+        "url": "http://127.0.0.1:8765/mcp"
+      },
+      "local": {
+        "type": "remote",
+        "url": "http://127.0.0.1:9999/mcp"
+      },
+      "memory": {
+        "type": "local",
+        "command": [
+          "python3",
+          "/data/user/0/in.antigem/files/home/.config/opencode/tools/memory_mcp.py"
+        ],
+        "protocol": "legacy",
+        "timeout": {
+          "catalog": 10000,
+          "execution": 600000
+        },
+        "codemode": false
+      },
+      "ask": {
+        "type": "local",
+        "command": [
+          "python3",
+          "/data/user/0/in.antigem/files/home/projects/Ask-MCP/ask_mcp.py"
+        ],
+        "protocol": "legacy",
+        "timeout": {
+          "catalog": 10000,
+          "execution": 600000
+        }
+      },
+      "zword": {
+        "command": [
+          "/data/user/0/in.antigem/files/home/.local/opt/zword/zword-v0.2.5-aarch64-unknown-linux-gnu/zword-mcp",
+          "--store",
+          "/data/user/0/in.antigem/files/home/zword/store",
+          "--import-root",
+          "/data/user/0/in.antigem/files/home",
+          "--import-root",
+          "/data/user/0/in.antigem/files/usr",
+          "--import-root",
+          "/sdcard",
+          "--tools",
+          "core,bytecode,materialize_member"
+        ],
+        "type": "local"
+      }
     },
-    "web": {
+    "spannercg": {
       "type": "local",
       "command": [
-        "python3",
-        "/content/oc/config/.config/opencode/tools/web_mcp.py"
+        "spannercg",
+        "serve",
+        "--mcp"
       ],
-      "cwd": "/content/workspace",
-      "enabled": true,
-      "timeout": 600000
-    },
-    "driveTrash": {
-      "type": "local",
-      "command": [
-        "python3",
-        "/content/oc/config/.config/opencode/tools/drive_trash_mcp.py"
-      ],
-      "enabled": true,
-      "timeout": 600000
+      "enabled": true
     }
   }
 }
