@@ -35,60 +35,29 @@
     }
   },
   "mcp": {
-    "servers": {
-      "WBEditor": {
-        "type": "remote",
-        "url": "http://127.0.0.1:8765/mcp"
-      },
-      "colab": {
-        "type": "remote",
-        "url": "http://127.0.0.1:8765/mcp"
-      },
-      "local": {
-        "type": "remote",
-        "url": "http://127.0.0.1:9999/mcp"
-      },
-      "memory": {
-        "type": "local",
-        "command": [
-          "python3",
-          "/data/user/0/in.antigem/files/home/.config/opencode/tools/memory_mcp.py"
-        ],
-        "protocol": "legacy",
-        "timeout": {
-          "catalog": 10000,
-          "execution": 600000
-        },
-        "codemode": false
-      },
-      "ask": {
-        "type": "local",
-        "command": [
-          "python3",
-          "/data/user/0/in.antigem/files/home/projects/Ask-MCP/ask_mcp.py"
-        ],
-        "protocol": "legacy",
-        "timeout": {
-          "catalog": 10000,
-          "execution": 600000
-        }
-      },
-      "zword": {
-        "command": [
-          "/data/user/0/in.antigem/files/home/.local/opt/zword/zword-v0.2.5-aarch64-unknown-linux-gnu/zword-mcp",
-          "--store",
-          "/data/user/0/in.antigem/files/home/zword/store",
-          "--import-root",
-          "/data/user/0/in.antigem/files/home",
-          "--import-root",
-          "/data/user/0/in.antigem/files/usr",
-          "--import-root",
-          "/sdcard",
-          "--tools",
-          "core,bytecode,materialize_member"
-        ],
-        "type": "local"
-      }
+    "memory": {
+      "type": "local",
+      "command": [
+        "python3",
+        "/content/oc/config/.config/opencode/tools/memory_mcp.py"
+      ],
+      "enabled": true
+    },
+    "drive-trash": {
+      "type": "local",
+      "command": [
+        "python3",
+        "/content/oc/config/.config/opencode/tools/drive_trash_mcp.py"
+      ],
+      "enabled": true
+    },
+    "web": {
+      "type": "local",
+      "command": [
+        "python3",
+        "/content/oc/config/.config/opencode/tools/web_mcp.py"
+      ],
+      "enabled": true
     },
     "spannercg": {
       "type": "local",
