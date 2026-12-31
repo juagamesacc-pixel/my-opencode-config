@@ -9,6 +9,14 @@
       "options": {
         "baseURL": "https://router.bynara.id/v1",
         "apiKey": "sk-nry-F8mYEzJmdz9gM2kK_MbzGABYKmOjnjO2O9kZ79gw_C4"
+      },
+      "models": {
+        "glm-5.3-flash-free": {
+          "name": "GLM 5.3 Flash Free"
+        },
+        "mistral-medium-free": {
+          "name": "Mistral Medium Free"
+        }
       }
     }
   },
