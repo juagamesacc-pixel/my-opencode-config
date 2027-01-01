@@ -20,6 +20,7 @@ Zero-config contract (the agent never provides a PAT, URL, or login):
 State (run id, tunnel URL) persists in $TMPDIR/andemu_mcp_state.json so a
 server restart does not lose a running emulator session.
 """
+import calendar
 import json
 import os
 import re
@@ -34,6 +35,15 @@ OWNER = os.environ.get("ANDEMU_OWNER", "Jasim2027")
 REPO = os.environ.get("ANDEMU_REPO", "Andemu")
 WORKFLOW = os.environ.get("ANDEMU_WORKFLOW", "android-remote.yml")
 BRANCH = os.environ.get("ANDEMU_BRANCH", "main")
+
+# Session lifetime policy: every emulator session auto-destroys 40 minutes
+# after the API URL is confirmed, and a 5-minute cooldown blocks the next
+# start after any destroy (auto or manual). Both are enforced twice: here in
+# the MCP (watchdog thread + lazy check on every tool call) and inside the
+# workflow itself (start-remote.sh countdown), so the session dies even if
+# this MCP is offline.
+AUTO_DESTROY_MINUTES = max(0, int(os.environ.get("ANDEMU_AUTO_DESTROY_MINUTES", "40")))
+COOLDOWN_MINUTES = max(0, int(os.environ.get("ANDEMU_COOLDOWN_MINUTES", "5")))
 
 API = "https://api.github.com"
 TUNNEL_RE = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
@@ -68,6 +78,10 @@ STATE = {
     "run_conclusion": None,
     "api_url": None,
     "api_url_found_at": None,
+    "api_url_pending": None,
+    "auto_destroy_at": None,
+    "cooldown_until": None,
+    "last_destroy": None,
     "dispatched_at": None,
     "last_poll": 0.0,
     "last_run_id": None,
@@ -235,6 +249,12 @@ def _bg_poll():
     while time.time() < deadline and not STATE.get("api_url"):
         try:
             if _discover_url(force=True):
+                # URL confirmed: arm the auto-destroy countdown + watchdog.
+                if not STATE.get("auto_destroy_at"):
+                    destroy_ts = time.time() + AUTO_DESTROY_MINUTES * 60
+                    STATE["auto_destroy_at"] = time.strftime(
+                        "%Y-%m-%dT%H:%M:%SZ", time.gmtime(destroy_ts))
+                    _save_state()
                 return
             if STATE.get("run_conclusion") and not STATE.get("api_url"):
                 return  # run finished without ever exposing a URL
@@ -343,7 +363,181 @@ def _discover_url(force=False):
     return None
 
 
+# ---------------------------------------------------------------------------
+# Auto-destroy countdown + cooldown engine
+# ---------------------------------------------------------------------------
+
+def _now_iso():
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _parse_iso(value):
+    """Parse a UTC ISO timestamp (as stored) to epoch seconds."""
+    if not value:
+        return None
+    try:
+        return calendar.timegm(time.strptime(value, "%Y-%m-%dT%H:%M:%SZ"))
+    except Exception:
+        return None
+
+
+def _remaining_seconds(iso_or_ts):
+    """Seconds until an ISO timestamp or epoch value passes; None if invalid."""
+    if iso_or_ts is None:
+        return None
+    if isinstance(iso_or_ts, (int, float)):
+        return int(iso_or_ts - time.time())
+    ts = _parse_iso(iso_or_ts)
+    return None if ts is None else int(ts - time.time())
+
+
+def _fmt_secs(secs):
+    if secs is None or secs <= 0:
+        return "0m 00s"
+    secs = int(secs)
+    return "%dm %02ds" % (secs // 60, secs % 60)
+
+
+def _expire_cooldown():
+    """Clear an expired cooldown so timers only show while actually active."""
+    until = STATE.get("cooldown_until")
+    if until:
+        remain = _remaining_seconds(until)
+        if remain is None or remain <= 0:
+            STATE["cooldown_until"] = None
+            _save_state()
+
+
+def _schedule_cooldown(reason):
+    if COOLDOWN_MINUTES <= 0:
+        STATE["cooldown_until"] = None
+        STATE["last_destroy"] = {
+            "reason": reason, "at": _now_iso(),
+            "cooldown_seconds": 0}
+        return
+    until_ts = time.time() + COOLDOWN_MINUTES * 60
+    STATE["cooldown_until"] = time.strftime(
+        "%Y-%m-%dT%H:%M:%SZ", time.gmtime(until_ts))
+    STATE["last_destroy"] = {
+        "reason": reason, "at": _now_iso(),
+        "cooldown_seconds": COOLDOWN_MINUTES * 60}
+    _save_state()
+
+
+def _timer_info():
+    """Countdown/cooldown snapshot merged into get_status and get_id."""
+    _expire_cooldown()
+    info = {
+        "auto_destroy_policy": {
+            "countdown_minutes": AUTO_DESTROY_MINUTES,
+            "cooldown_minutes": COOLDOWN_MINUTES,
+            "note": "Countdown starts when the API URL is confirmed; on "
+                    "expiry the emulator is shut down gracefully and the "
+                    "workflow cancelled, then a cooldown blocks the next "
+                    "start.",
+        },
+    }
+    if STATE.get("run_id") and STATE.get("auto_destroy_at"):
+        remain = _remaining_seconds(STATE["auto_destroy_at"])
+        if remain is not None:
+            info["countdown"] = {
+                "active": True,
+                "auto_destroy_at": STATE["auto_destroy_at"],
+                "remaining_seconds": max(0, remain),
+                "remaining_human": _fmt_secs(max(0, remain)),
+            }
+    if STATE.get("cooldown_until"):
+        remain = _remaining_seconds(STATE["cooldown_until"])
+        if remain and remain > 0:
+            info["cooldown"] = {
+                "active": True,
+                "cooldown_until": STATE["cooldown_until"],
+                "remaining_seconds": remain,
+                "remaining_human": _fmt_secs(remain),
+            }
+        else:
+            info["cooldown"] = {"active": False}
+    if STATE.get("last_destroy"):
+        info["last_destroy"] = STATE["last_destroy"]
+    return info
+
+
+def _do_auto_destroy(reason):
+    """Kill the session: graceful shutdown, cancel workflow, start cooldown."""
+    graceful = None
+    if STATE.get("api_url"):
+        try:
+            code, body = _api("POST", "/v1/shutdown",
+                              body={"reason": "auto-destroy: %s" % reason,
+                                    "delay": 1}, timeout=15)
+            graceful = {"http": code, "response": body}
+        except Exception as exc:
+            graceful = {"error": str(exc)}
+    run_id = STATE.get("run_id")
+    cancel = None
+    if run_id:
+        try:
+            code, resp = _gh("POST", "/repos/%s/%s/actions/runs/%s/cancel"
+                             % (OWNER, REPO, run_id))
+            cancel = {"http": code}
+        except Exception as exc:
+            cancel = {"error": str(exc)}
+    _schedule_cooldown(reason)
+    STATE.update({"run_id": None, "api_url": None, "run_url": None,
+                  "run_conclusion": None, "api_url_found_at": None,
+                  "auto_destroy_at": None, "dispatched_at": None,
+                  "last_poll": 0.0})
+    _save_state()
+    return {
+        "ok": True,
+        "auto_destroyed": True,
+        "source": "watchdog",
+        "reason": reason,
+        "run_id": run_id,
+        "graceful_shutdown": graceful,
+        "workflow_cancel": cancel,
+        "cooldown_until": STATE.get("cooldown_until"),
+        "cooldown_remaining_seconds": _remaining_seconds(
+            STATE.get("cooldown_until")),
+        "cooldown_remaining_human": _fmt_secs(
+            _remaining_seconds(STATE.get("cooldown_until")) or 0),
+        "detail": "Auto-destroy fired: emulator shut down, workflow "
+                  "cancelled, %d-minute cooldown started."
+                  % COOLDOWN_MINUTES,
+    }
+
+
+def _watchdog():
+    """Background thread that enforces the countdown while the MCP runs."""
+    while True:
+        try:
+            _expire_cooldown()
+            if STATE.get("run_id") and STATE.get("auto_destroy_at"):
+                if (_remaining_seconds(STATE["auto_destroy_at"]) or 0) <= 0:
+                    _do_auto_destroy("countdown expiry (watchdog)")
+        except Exception:
+            pass
+        time.sleep(5)
+
+
 def do_start(args):
+    # Cooldown gate: refuse to dispatch during the post-destroy cooldown.
+    _expire_cooldown()
+    until = STATE.get("cooldown_until")
+    if until:
+        if (remain := _remaining_seconds(until)) and remain > 0:
+            return {
+                "ok": False,
+                "cooldown_active": True,
+                "cooldown_until": until,
+                "cooldown_remaining_seconds": remain,
+                "cooldown_remaining_human": _fmt_secs(remain),
+                "detail": "Start blocked by the %d-minute post-destroy "
+                          "cooldown. Wait %s and call start_emulator again."
+                          % (COOLDOWN_MINUTES, _fmt_secs(remain)),
+            }
+        STATE["cooldown_until"] = None
+        _save_state()
     run = _active_run()
     if run and run.get("status") in ("queued", "in_progress"):
         return {
@@ -352,6 +546,7 @@ def do_start(args):
             "run_id": STATE["run_id"],
             "run_url": STATE.get("run_url"),
             "status": run.get("status"),
+            "auto_destroy_at": STATE.get("auto_destroy_at"),
             "message": "Emulator workflow is already running; call get_status "
                        "until connected.",
         }
@@ -377,7 +572,8 @@ def do_start(args):
                            "yet; try get_status in a minute.")
     STATE.update({"run_id": run_id, "run_url": run_url, "status": status,
                   "run_conclusion": None, "api_url": None,
-                  "api_url_found_at": None, "dispatched_at": dispatched_at,
+                  "api_url_found_at": None, "auto_destroy_at": None,
+                  "dispatched_at": dispatched_at,
                   "last_poll": 0.0, "last_run_id": run_id})
     _save_state()
     threading.Thread(target=_bg_poll, daemon=True).start()
@@ -389,9 +585,16 @@ def do_start(args):
         "run_url": run_url,
         "status": status,
         "actor": actor,
+        "auto_destroy_policy": (
+            "The emulator auto-destroys %d minutes after the API URL is "
+            "confirmed (graceful shutdown + workflow cancel), followed by a "
+            "%d-minute cooldown before start_emulator is accepted again."
+            % (AUTO_DESTROY_MINUTES, COOLDOWN_MINUTES)),
         "message": "Workflow dispatched. Boot + tunnel take ~5-10 min; a "
                    "background poller is regex-scraping the logs for the "
-                   "tunnel URL. Poll get_status until connected=true.",
+                   "tunnel URL. Poll get_status until connected=true; the "
+                   "%d-minute auto-destroy countdown starts once connected."
+                   % AUTO_DESTROY_MINUTES,
     }
 
 
@@ -420,16 +623,24 @@ def do_stop(args):
                   "shortly." if code in (202, 200)
                   else _dumps_trunc(resp, 300),
     }
+    _schedule_cooldown("manual stop_emulator")
     STATE.update({"run_id": None, "api_url": None, "run_url": None,
                   "run_conclusion": None, "api_url_found_at": None,
-                  "dispatched_at": None, "last_poll": 0.0})
+                  "auto_destroy_at": None, "dispatched_at": None,
+                  "last_poll": 0.0})
     _save_state()
+    result["cooldown_until"] = STATE.get("cooldown_until")
+    if STATE.get("cooldown_until"):
+        result["cooldown_remaining_seconds"] = _remaining_seconds(
+            STATE["cooldown_until"])
+        result["detail"] += " A %d-minute cooldown applies before the next " \
+                            "start." % COOLDOWN_MINUTES
     return result
 
 
 def do_get_id(args):
     run_id = STATE.get("run_id") or STATE.get("last_run_id")
-    return {
+    result = {
         "ok": True,
         "id": ("andemu-%s" % run_id) if run_id else None,
         "run_id": run_id,
@@ -439,15 +650,26 @@ def do_get_id(args):
         "dispatched_at": STATE.get("dispatched_at"),
         "state_file": STATE_PATH,
     }
+    result.update(_timer_info())
+    return result
 
 
 def do_get_status(args):
     force = bool(args.get("force"))
+    _expire_cooldown()
+    # Lazy watchdog: a tool call past the deadline destroys immediately
+    # (covers the case where the MCP was restarted and lost the thread).
+    if STATE.get("run_id") and STATE.get("auto_destroy_at"):
+        if (_remaining_seconds(STATE["auto_destroy_at"]) or 0) <= 0:
+            return dict(_do_auto_destroy("lazy watchdog"),
+                        **{"source": "lazy_watchdog"})
     if not STATE.get("run_id"):
-        return {"ok": True, "connected": False, "state": "disconnected",
-                "detail": "No emulator started by this MCP. Call "
-                          "start_emulator first.",
-                "last_run_id": STATE.get("last_run_id")}
+        result = {"ok": True, "connected": False, "state": "disconnected",
+                  "detail": "No emulator started by this MCP. Call "
+                            "start_emulator first.",
+                  "last_run_id": STATE.get("last_run_id")}
+        result.update(_timer_info())
+        return result
     run = _active_run() or {}
     url = _discover_url(force=force)
     run_status = run.get("status", "unknown")
@@ -457,7 +679,7 @@ def do_get_status(args):
         try:
             started = time.strptime(STATE["dispatched_at"],
                                     "%Y-%m-%dT%H:%M:%SZ")
-            elapsed_min = round((time.time() - time.mktime(started)) / 60.0, 1)
+            elapsed_min = round((time.time() - calendar.timegm(started)) / 60.0, 1)
         except Exception:
             pass
 
@@ -465,39 +687,61 @@ def do_get_status(args):
         try:
             code, body = _api("GET", "/v1/status", timeout=15)
             if code == 200 and isinstance(body, dict) and body.get("ok"):
-                return {"ok": True, "connected": True, "state": "connected",
-                        "api_url": STATE["api_url"], "run_id": STATE["run_id"],
-                        "run_status": run_status, "elapsed_minutes": elapsed_min,
-                        "device": {k: body.get(k) for k in
-                                   ("device", "boot_completed", "boot_status",
-                                    "api_version", "uptime_seconds")}}
-            return {"ok": True, "connected": False, "state": "unreachable",
-                    "api_url": STATE["api_url"], "run_status": run_status,
-                    "elapsed_minutes": elapsed_min,
-                    "detail": "Tunnel URL known but API probe returned HTTP %s."
-                              % code}
+                STATE["api_url"] = STATE["api_url"]  # confirmed usable
+                if not STATE.get("auto_destroy_at"):
+                    destroy_ts = time.time() + AUTO_DESTROY_MINUTES * 60
+                    STATE["auto_destroy_at"] = time.strftime(
+                        "%Y-%m-%dT%H:%M:%SZ", time.gmtime(destroy_ts))
+                    _save_state()
+                    threading.Thread(target=_watchdog, daemon=True).start()
+                result = {"ok": True, "connected": True, "state": "connected",
+                          "api_url": STATE["api_url"], "run_id": STATE["run_id"],
+                          "run_status": run_status,
+                          "elapsed_minutes": elapsed_min,
+                          "device": {k: body.get(k) for k in
+                                     ("device", "boot_completed",
+                                      "boot_status", "api_version",
+                                      "uptime_seconds")}}
+                result.update(_timer_info())
+                return result
+            result = {"ok": True, "connected": False, "state": "unreachable",
+                      "api_url": STATE["api_url"], "run_status": run_status,
+                      "elapsed_minutes": elapsed_min,
+                      "detail": "Tunnel URL known but API probe returned "
+                                "HTTP %s." % code}
+            result.update(_timer_info())
+            return result
         except Exception as exc:
-            return {"ok": True, "connected": False, "state": "starting",
-                    "api_url": STATE.get("api_url_pending")
-                               or STATE.get("api_url"),
-                    "run_status": run_status,
-                    "elapsed_minutes": elapsed_min,
-                    "detail": "API not reachable yet (%s). Cloudflare DNS can "
-                              "take ~12 min; the workflow self-checks then." % exc}
+            result = {"ok": True, "connected": False, "state": "starting",
+                      "api_url": STATE.get("api_url_pending")
+                                 or STATE.get("api_url"),
+                      "run_status": run_status,
+                      "elapsed_minutes": elapsed_min,
+                      "detail": "API not reachable yet (%s). Cloudflare DNS "
+                                "can take ~12 min; the workflow self-checks "
+                                "then." % exc}
+            result.update(_timer_info())
+            return result
     if run_status in ("queued", "in_progress"):
-        return {"ok": True, "connected": False, "state": "starting",
-                "run_id": STATE["run_id"], "run_url": STATE.get("run_url"),
-                "run_status": run_status, "elapsed_minutes": elapsed_min,
-                "detail": "Workflow is running but the tunnel URL has not "
-                          "appeared in the logs yet. Keep polling."}
+        result = {"ok": True, "connected": False, "state": "starting",
+                  "run_id": STATE["run_id"], "run_url": STATE.get("run_url"),
+                  "run_status": run_status, "elapsed_minutes": elapsed_min,
+                  "detail": "Workflow is running but the tunnel URL has not "
+                            "appeared in the logs yet. Keep polling."}
+        result.update(_timer_info())
+        return result
     if run_status == "completed":
-        return {"ok": True, "connected": False, "state": "disconnected",
-                "run_id": STATE["run_id"], "conclusion": conclusion,
-                "detail": "Workflow run finished (conclusion: %s) without a "
-                          "usable tunnel. Start a new one."
-                          % (conclusion or "unknown")}
-    return {"ok": True, "connected": False, "state": "unknown",
-            "run_status": run_status}
+        result = {"ok": True, "connected": False, "state": "disconnected",
+                  "run_id": STATE["run_id"], "conclusion": conclusion,
+                  "detail": "Workflow run finished (conclusion: %s) without a "
+                            "usable tunnel. Start a new one."
+                            % (conclusion or "unknown")}
+        result.update(_timer_info())
+        return result
+    result = {"ok": True, "connected": False, "state": "unknown",
+              "run_status": run_status}
+    result.update(_timer_info())
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -694,13 +938,16 @@ def do_shutdown(args):
         body["delay"] = float(args["delay"])
     code, resp = _api("POST", "/v1/shutdown", body=body, timeout=30)
     if code in (200, 202):
+        _schedule_cooldown("graceful shutdown_emulator tool")
         STATE.update({"run_id": None, "api_url": None, "run_url": None,
                       "run_conclusion": None, "api_url_found_at": None,
-                      "dispatched_at": None, "last_poll": 0.0})
+                      "auto_destroy_at": None, "dispatched_at": None,
+                      "last_poll": 0.0})
         _save_state()
     return {"http": code, "response": resp,
             "note": "Graceful self-destruct requested; workflow ends on its "
-                    "own. Use stop_emulator to cancel the run immediately."}
+                    "own. Use stop_emulator to cancel the run immediately.",
+            "cooldown_until": STATE.get("cooldown_until")}
 
 
 def do_overview(args):
@@ -764,19 +1011,26 @@ TOOLS = [
           "Start the remote Android emulator by dispatching the %s/%s "
           "workflow (%s). Zero-config: PAT is self-resolved and the tunnel "
           "URL is regex-scraped from the workflow logs by a background "
-          "poller. Returns the run id." % (OWNER, REPO, WORKFLOW), {}),
+          "poller. Returns the run id. The session auto-destroys %d minutes "
+          "after connect (then %d-minute cooldown before restart): use "
+          "get_status and watch the countdown — finish work or call "
+          "stop_emulator before it expires."
+          % (OWNER, REPO, WORKFLOW, AUTO_DESTROY_MINUTES, COOLDOWN_MINUTES), {}),
     _tool("stop_emulator",
           "Stop the emulator: best-effort graceful /v1/shutdown, then cancel "
           "the GitHub Actions run (kills emulator + tunnel).", {}),
     _tool("get_id",
           "Return the identification for the current/last emulator session "
-          "(id like 'andemu-<run_id>', run id, API URL if known, workflow).",
-          {}),
+          "(id like 'andemu-<run_id>', run id, API URL if known, workflow) "
+          "plus the auto-destroy countdown and cooldown timers.", {}),
     _tool("get_status",
           "Connected/disconnected info for the emulator. States: connected, "
           "starting (workflow running, URL not in logs yet), unreachable "
           "(URL known, API not answering), disconnected. Also lazily polls "
-          "the workflow logs to discover the URL.",
+          "the workflow logs to discover the URL, and always includes the "
+          "auto-destroy countdown (remaining time until the emulator is "
+          "destroyed) and the post-destroy cooldown timer. The countdown "
+          "starts when connected: plan work to finish before it hits zero.",
           {"force": _b("Force an immediate log scrape instead of the "
                        "throttled poll.")}),
     _tool("device_status",
@@ -957,6 +1211,7 @@ def handle_message(msg):
 
 def main():
     _load_state()
+    threading.Thread(target=_watchdog, daemon=True).start()
     stdin = sys.stdin
     stdout = sys.stdout
     while True:
