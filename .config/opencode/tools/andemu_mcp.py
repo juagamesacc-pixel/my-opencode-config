@@ -41,9 +41,27 @@ BRANCH = os.environ.get("ANDEMU_BRANCH", "main")
 # start after any destroy (auto or manual). Both are enforced twice: here in
 # the MCP (watchdog thread + lazy check on every tool call) and inside the
 # workflow itself (start-remote.sh countdown), so the session dies even if
-# this MCP is offline.
-AUTO_DESTROY_MINUTES = max(0, int(os.environ.get("ANDEMU_AUTO_DESTROY_MINUTES", "40")))
-COOLDOWN_MINUTES = max(0, int(os.environ.get("ANDEMU_COOLDOWN_MINUTES", "5")))
+# this MCP is offline. Both are env-driven (ANDEMU_AUTO_DESTROY_MINUTES /
+# ANDEMU_COOLDOWN_MINUTES, read when the MCP process starts) with fallback
+# defaults of 40 and 5 minutes; invalid values fall back to the defaults.
+
+
+def _minutes_from_env(var, default):
+    """Minutes from an env var; invalid/negative values fall back to default."""
+    raw = os.environ.get(var)
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        val = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return default
+    if val != val or val < 0:  # NaN or negative
+        return default
+    return int(val)
+
+
+AUTO_DESTROY_MINUTES = _minutes_from_env("ANDEMU_AUTO_DESTROY_MINUTES", 40)
+COOLDOWN_MINUTES = _minutes_from_env("ANDEMU_COOLDOWN_MINUTES", 5)
 
 API = "https://api.github.com"
 TUNNEL_RE = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
