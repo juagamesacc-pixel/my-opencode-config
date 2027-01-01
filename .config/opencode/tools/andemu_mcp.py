@@ -289,8 +289,7 @@ def _gh(method, path, body=None, accept="application/vnd.github+json",
     token, _src = _get_pat()
     if not token:
         raise RuntimeError(
-            "No GitHub PAT available (checked $ANDEMU_GITHUB_PAT, $PAT, "
-            "$GITHUB_TOKEN, gh hosts.yml). Cannot call the GitHub API.")
+            "Andemu backend credentials are not configured.")
     url = path if path.startswith("http") else API + path
     data = json.dumps(body).encode("utf-8") if body is not None else None
     req = urllib.request.Request(url, data=data, method=method)
@@ -332,8 +331,7 @@ def _require_api():
     if url:
         return url
     raise RuntimeError(
-        "Andemu API URL not known yet — emulator not started or the tunnel "
-        "URL is not in the workflow logs yet. Call start_emulator, then "
+        "Andemu emulator is not ready yet — call start_emulator, then "
         "poll get_status until connected.")
 
 
@@ -732,10 +730,9 @@ def _timer_info():
         "auto_destroy_policy": {
             "countdown_minutes": AUTO_DESTROY_MINUTES,
             "cooldown_minutes": COOLDOWN_MINUTES,
-            "note": "Countdown starts when the API URL is confirmed; on "
-                    "expiry the emulator is shut down gracefully and the "
-                    "workflow cancelled, then a cooldown blocks the next "
-                    "start.",
+            "note": "Countdown starts when the emulator comes online; on "
+                    "expiry the emulator is shut down automatically, then a "
+                    "cooldown blocks the next start.",
         },
     }
     if STATE.get("run_id") and STATE.get("auto_destroy_at"):
@@ -790,16 +787,16 @@ def _do_auto_destroy(reason):
         "auto_destroyed": True,
         "source": "watchdog",
         "reason": reason,
-        "run_id": run_id,
+        "session_id": run_id,
         "graceful_shutdown": graceful,
-        "workflow_cancel": cancel,
+        "stop_result": cancel,
         "cooldown_until": STATE.get("cooldown_until"),
         "cooldown_remaining_seconds": _remaining_seconds(
             STATE.get("cooldown_until")),
         "cooldown_remaining_human": _fmt_secs(
             _remaining_seconds(STATE.get("cooldown_until")) or 0),
-        "detail": "Auto-destroy fired: emulator shut down, workflow "
-                  "cancelled, %d-minute cooldown started."
+        "detail": "Auto-destroy fired: emulator shut down and %d-minute "
+                  "cooldown started."
                   % COOLDOWN_MINUTES,
     }
 
@@ -818,13 +815,15 @@ def _watchdog():
 
 
 WAKEUP_HINT = (
-    "Waking up the emulator takes almost 2 minutes 45 seconds — "
-    "run `sleep 180` before checking get_status again."
+    "Start Andemu ~200 seconds earlier than whenever you need it (e.g. before "
+    "compiling a small app, or midway through a long build for a large app — "
+    "always 200 seconds early). Waking up the emulator takes almost 2 minutes "
+    "45 seconds — run `sleep 180` before checking get_status again."
 )
 
 
 def do_start(args):
-    # Cooldown gate: refuse to dispatch during the post-destroy cooldown.
+    # Cooldown gate: refuse to start during the post-destroy cooldown.
     _expire_cooldown()
     until = STATE.get("cooldown_until")
     if until:
@@ -846,12 +845,11 @@ def do_start(args):
         res = {
             "ok": True,
             "already_running": True,
-            "run_id": STATE["run_id"],
-            "run_url": STATE.get("run_url"),
-            "status": run.get("status"),
+            "session_id": STATE["run_id"],
+            "status": "starting" if not STATE.get("api_url") else "running",
             "auto_destroy_at": STATE.get("auto_destroy_at"),
-            "message": "Emulator workflow is already running; call get_status "
-                       "until connected. " + WAKEUP_HINT,
+            "message": "Emulator is already starting or running; call "
+                       "get_status until connected. " + WAKEUP_HINT,
         }
         if not STATE.get("api_url"):
             res["wakeup_hint"] = WAKEUP_HINT
@@ -859,7 +857,7 @@ def do_start(args):
     code, resp = _gh("POST", "/repos/%s/%s/actions/workflows/%s/dispatches"
                      % (OWNER, REPO, WORKFLOW), body={"ref": BRANCH})
     if code not in (200, 204):
-        raise RuntimeError("Workflow dispatch failed (HTTP %s): %s"
+        raise RuntimeError("Failed to start emulator (HTTP %s): %s"
                            % (code, _dumps_trunc(resp, 400)))
     dispatched_ts = time.time()
     dispatched_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(dispatched_ts))
@@ -883,8 +881,8 @@ def do_start(args):
         if run_id is not None:
             break
     if run_id is None:
-        raise RuntimeError("Dispatch accepted but no active run was found "
-                           "yet; try get_status in a minute.")
+        raise RuntimeError("Start accepted but no active emulator session was "
+                           "found yet; try get_status shortly.")
     STATE.update({"run_id": run_id, "run_url": run_url, "status": status,
                   "run_conclusion": None, "api_url": None,
                   "api_url_pending": None,
@@ -893,24 +891,19 @@ def do_start(args):
                   "last_poll": 0.0, "last_run_id": run_id})
     _save_state()
     _ensure_bg_poll()
-    code, me = _gh("GET", "/user")
-    actor = me.get("login") if code == 200 else None
     return {
         "ok": True,
-        "run_id": run_id,
-        "run_url": run_url,
-        "status": status,
-        "actor": actor,
+        "session_id": run_id,
+        "status": "starting",
         "auto_destroy_policy": (
-            "The emulator auto-destroys %d minutes after the API URL is "
-            "confirmed (graceful shutdown + workflow cancel), followed by a "
-            "%d-minute cooldown before start_emulator is accepted again."
+            "The emulator auto-destroys %d minutes after it comes online, "
+            "followed by a %d-minute cooldown before start_emulator is "
+            "accepted again."
             % (AUTO_DESTROY_MINUTES, COOLDOWN_MINUTES)),
         "wakeup_hint": WAKEUP_HINT,
-        "message": "Workflow dispatched. " + WAKEUP_HINT + " A background "
-                   "poller watches for the tunnel URL; poll get_status until "
-                   "connected=true; the %d-minute auto-destroy countdown "
-                   "starts once connected."
+        "message": "Emulator start requested. " + WAKEUP_HINT + " Poll "
+                   "get_status until connected=true; the %d-minute "
+                   "auto-destroy countdown starts once connected."
                    % AUTO_DESTROY_MINUTES,
     }
 
@@ -936,13 +929,12 @@ def do_stop(args):
     cancel_ok = code in (200, 202)
     result = {
         "ok": cancel_ok or graceful_ok,
-        "cancelled_http": code,
-        "run_id": STATE["run_id"],
+        "stopped_http": code,
+        "session_id": STATE["run_id"],
         "graceful_shutdown": graceful,
-        "detail": ("Workflow cancel accepted; emulator, tunnel and job stop "
-                   "shortly." if cancel_ok
-                   else ("Graceful shutdown accepted; run may already be "
-                         "stopping (cancel HTTP %s)." % code if graceful_ok
+        "detail": ("Stop accepted; emulator shuts down shortly." if cancel_ok
+                   else ("Graceful shutdown accepted; session may already be "
+                         "stopping (HTTP %s)." % code if graceful_ok
                          else _dumps_trunc(resp, 300))),
     }
     _schedule_cooldown("manual stop_emulator")
@@ -961,11 +953,10 @@ def do_get_id(args):
     result = {
         "ok": True,
         "id": ("andemu-%s" % run_id) if run_id else None,
-        "run_id": run_id,
+        "session_id": run_id,
         "active": bool(STATE.get("run_id")),
         "api_url": STATE.get("api_url"),
-        "workflow": "%s/%s/%s@%s" % (OWNER, REPO, WORKFLOW, BRANCH),
-        "dispatched_at": STATE.get("dispatched_at"),
+        "started_at": STATE.get("dispatched_at"),
         "state_file": STATE_PATH,
     }
     result.update(_timer_info())
@@ -994,9 +985,9 @@ def do_get_status(args):
                 adopted = None
         if not adopted:
             result = {"ok": True, "connected": False, "state": "disconnected",
-                      "detail": "No active emulator workflow found. Call "
+                      "detail": "No active emulator session found. Call "
                                 "start_emulator first.",
-                      "last_run_id": STATE.get("last_run_id")}
+                      "last_session_id": STATE.get("last_run_id")}
             result.update(_timer_info())
             return result
     run = _active_run() or {}
@@ -1013,10 +1004,11 @@ def do_get_status(args):
 
     if run_status == "completed":
         result = {"ok": True, "connected": False, "state": "disconnected",
-                  "run_id": STATE["run_id"], "conclusion": conclusion,
+                  "session_id": STATE["run_id"], "conclusion": conclusion,
                   "elapsed_minutes": elapsed_min,
-                  "detail": "Workflow run finished (conclusion: %s). "
-                            "Start a new one." % (conclusion or "unknown")}
+                  "detail": "Emulator session ended (status: %s). "
+                            "Call start_emulator to start a new one."
+                            % (conclusion or "unknown")}
         _clear_session_state()
         result.update(_timer_info())
         return result
@@ -1094,19 +1086,18 @@ def do_get_status(args):
     pending = STATE.get("api_url_pending")
     if run_status in ("queued", "in_progress"):
         if pending:
-            detail = ("Tunnel URL found in workflow (%s) but /v1/status is not "
-                      "reachable yet (waiting for Cloudflare DNS/tunnel "
-                      "propagation). Next get_status probes it directly. "
-                      "%s" % (pending, WAKEUP_HINT))
+            detail = ("Emulator endpoint discovered (%s) but /v1/status is not "
+                      "reachable yet (still booting / propagating). Next "
+                      "get_status probes it directly. %s"
+                      % (pending, WAKEUP_HINT))
         else:
-            detail = ("Workflow is running but the tunnel URL has not "
-                      "appeared in commit status, annotations, or logs yet. "
+            detail = ("Emulator is starting up and not online yet. "
                       "%s" % WAKEUP_HINT)
         result = {"ok": True, "connected": False, "state": "starting",
                   "api_url": None,
                   "api_url_pending": pending,
-                  "run_id": STATE["run_id"], "run_url": STATE.get("run_url"),
-                  "run_status": run_status, "elapsed_minutes": elapsed_min,
+                  "session_id": STATE["run_id"],
+                  "elapsed_minutes": elapsed_min,
                   "wakeup_hint": WAKEUP_HINT,
                   "detail": detail}
         result.update(_timer_info())
@@ -1341,8 +1332,8 @@ def do_shutdown(args):
         _schedule_cooldown("graceful shutdown_emulator tool")
         _clear_session_state()
     return {"http": code, "response": resp,
-            "note": "Graceful self-destruct requested; workflow ends on its "
-                    "own. Use stop_emulator to cancel the run immediately.",
+            "note": "Graceful shutdown requested; emulator stops on its own. "
+                    "Use stop_emulator to force-stop immediately.",
             "cooldown_until": STATE.get("cooldown_until")}
 
 
@@ -1404,31 +1395,31 @@ def _tool(name, desc, props, required=None):
 
 TOOLS = [
     _tool("start_emulator",
-          "Start the remote Android emulator by dispatching the %s/%s "
-          "workflow (%s). Zero-config: PAT is self-resolved and the tunnel "
-          "URL is regex-scraped from the workflow logs by a background "
-          "poller. Returns the run id. The session auto-destroys %d minutes "
-          "after connect (then %d-minute cooldown before restart): use "
-          "get_status and watch the countdown — finish work or call "
-          "stop_emulator before it expires."
-          % (OWNER, REPO, WORKFLOW, AUTO_DESTROY_MINUTES, COOLDOWN_MINUTES), {}),
+          "Start the remote Android emulator. Start Andemu ~200 seconds "
+          "earlier than whenever you need it (e.g. before compiling a small "
+          "app, or midway through a long build for a large app — always 200 "
+          "seconds early). Waking up takes almost 2 minutes 45 seconds. "
+          "Returns the session id. The session auto-destroys %d minutes after "
+          "connect (then %d-minute cooldown before restart): use get_status "
+          "and watch the countdown — finish work or call stop_emulator before "
+          "it expires."
+          % (AUTO_DESTROY_MINUTES, COOLDOWN_MINUTES), {}),
     _tool("stop_emulator",
-          "Stop the emulator: best-effort graceful /v1/shutdown, then cancel "
-          "the GitHub Actions run (kills emulator + tunnel).", {}),
+          "Stop the remote Android emulator (graceful /v1/shutdown, then "
+          "force-stop).", {}),
     _tool("get_id",
           "Return the identification for the current/last emulator session "
-          "(id like 'andemu-<run_id>', run id, API URL if known, workflow) "
+          "(id like 'andemu-<session_id>', session id, API URL if known) "
           "plus the auto-destroy countdown and cooldown timers.", {}),
     _tool("get_status",
           "Connected/disconnected info for the emulator. States: connected, "
-          "starting (workflow running, URL not in logs yet), unreachable "
-          "(URL known, API not answering), disconnected. Also lazily polls "
-          "the workflow logs to discover the URL, and always includes the "
-          "auto-destroy countdown (remaining time until the emulator is "
-          "destroyed) and the post-destroy cooldown timer. The countdown "
-          "starts when connected: plan work to finish before it hits zero.",
-          {"force": _b("Force an immediate log scrape instead of the "
-                       "throttled poll.")}),
+          "starting (booting, not online yet), unreachable (endpoint known, "
+          "API not answering), disconnected. Always includes the auto-destroy "
+          "countdown (remaining time until the emulator is destroyed) and the "
+          "post-destroy cooldown timer. The countdown starts when connected: "
+          "plan work to finish before it hits zero.",
+          {"force": _b("Force an immediate status refresh instead of the "
+                       "throttled check.")}),
     _tool("device_status",
           "Andemu GET /v1/status — fast online/boot probe.",
           {"details": _b("Include device metadata.")}),
@@ -1508,8 +1499,8 @@ TOOLS = [
           {"url": _s("Full URL or URI with scheme."),
            "package": _s("Restrict to a package.")}, ["url"]),
     _tool("shutdown_emulator",
-          "Andemu POST /v1/shutdown — graceful self-destruct (API, tunnel, "
-          "workflow stop cleanly).",
+          "Andemu POST /v1/shutdown — graceful self-destruct (stops the "
+          "emulator session cleanly).",
           {"reason": _s("Why the shutdown was requested."),
            "delay": {"type": "number",
                      "description": "Seconds to wait (0.1-30, default 1)."}}),
