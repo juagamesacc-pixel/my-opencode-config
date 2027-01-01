@@ -21,10 +21,12 @@ State (run id, tunnel URL) persists in $TMPDIR/andemu_mcp_state.json so a
 server restart does not lose a running emulator session.
 """
 import calendar
+import http.client
 import json
 import os
 import re
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -65,12 +67,49 @@ COOLDOWN_MINUTES = _minutes_from_env("ANDEMU_COOLDOWN_MINUTES", 5)
 
 API = "https://api.github.com"
 TUNNEL_RE = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
-POLL_MIN_INTERVAL = 20.0        # seconds between log scrapes on lazy paths
-BG_POLL_INTERVAL = 30.0         # background poller cadence
+POLL_MIN_INTERVAL = 5.0         # seconds between GitHub API scrapes on lazy paths
+BG_POLL_INTERVAL = 8.0          # background poller cadence
 BG_POLL_MAX_AGE = 3600.0        # background poller gives up after 1 h
 GH_TIMEOUT = 30
 LOGS_TIMEOUT = 90
 API_TIMEOUT = 60
+
+_STATE_LOCK = threading.RLock()
+_THREAD_LOCK = threading.Lock()
+_WATCHDOG_STARTED = False
+_BG_POLL_STARTED = False
+
+
+def _ensure_watchdog():
+    global _WATCHDOG_STARTED
+    with _THREAD_LOCK:
+        if not _WATCHDOG_STARTED:
+            _WATCHDOG_STARTED = True
+            threading.Thread(target=_watchdog, daemon=True).start()
+
+
+def _ensure_bg_poll():
+    global _BG_POLL_STARTED
+    with _THREAD_LOCK:
+        if not _BG_POLL_STARTED:
+            _BG_POLL_STARTED = True
+            threading.Thread(target=_bg_poll, daemon=True).start()
+
+
+def _clear_session_state():
+    with _STATE_LOCK:
+        STATE.update({
+            "run_id": None,
+            "api_url": None,
+            "api_url_pending": None,
+            "run_url": None,
+            "run_conclusion": None,
+            "api_url_found_at": None,
+            "auto_destroy_at": None,
+            "dispatched_at": None,
+            "last_poll": 0.0,
+        })
+        _save_state()
 
 # ---------------------------------------------------------------------------
 # State (persisted so restarts keep a running session)
@@ -111,17 +150,32 @@ def _load_state():
         with open(STATE_PATH, "r", encoding="utf-8") as fh:
             saved = json.load(fh)
         if isinstance(saved, dict):
-            STATE.update({k: saved.get(k) for k in STATE})
+            with _STATE_LOCK:
+                STATE.update({k: saved.get(k) for k in STATE})
     except Exception:
         pass
 
 
 def _save_state():
+    """Atomically persist STATE so concurrent threads cannot corrupt the file."""
+    with _STATE_LOCK:
+        payload = json.dumps(STATE)
+    tmp_path = None
     try:
-        with open(STATE_PATH, "w", encoding="utf-8") as fh:
-            json.dump(STATE, fh)
+        state_dir = os.path.dirname(os.path.abspath(STATE_PATH)) or "."
+        fd, tmp_path = tempfile.mkstemp(prefix=".andemu_state_", suffix=".tmp",
+                                        dir=state_dir)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
+        os.replace(tmp_path, STATE_PATH)
+        tmp_path = None
     except Exception:
-        pass
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except Exception:
+                pass
 
 
 # ---------------------------------------------------------------------------
@@ -131,11 +185,66 @@ def _save_state():
 _PAT_CACHE = None
 
 
-def _get_pat():
+def _parse_gh_hosts_tokens(text):
+    """Parse github.com oauth_token entries from gh hosts.yml (any indentation)."""
+    tokens = {}
+    in_github = False
+    github_child_indent = None
+    users_indent = None
+    user_indent = None
+    current_user = None
+    for raw_line in text.splitlines():
+        if not raw_line.strip() or raw_line.lstrip().startswith("#"):
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+        stripped = raw_line.strip()
+        if indent == 0:
+            in_github = stripped.rstrip(":") == "github.com"
+            github_child_indent = None
+            users_indent = None
+            user_indent = None
+            current_user = None
+            continue
+        if not in_github:
+            continue
+        if github_child_indent is None:
+            github_child_indent = indent
+        if indent <= github_child_indent:
+            github_child_indent = indent
+            users_indent = None
+            user_indent = None
+            current_user = None
+            if stripped == "users:":
+                users_indent = indent
+            elif stripped.startswith("oauth_token:"):
+                val = stripped.split(":", 1)[1].strip().strip("'\"")
+                if val:
+                    tokens.setdefault("_default", val)
+            continue
+        if users_indent is not None:
+            if indent <= users_indent:
+                users_indent = None
+                user_indent = None
+                current_user = None
+                continue
+            if user_indent is None:
+                user_indent = indent
+            if indent == user_indent and stripped.endswith(":"):
+                current_user = stripped[:-1].strip()
+                continue
+            if current_user and indent > user_indent and stripped.startswith("oauth_token:"):
+                val = stripped.split(":", 1)[1].strip().strip("'\"")
+                if val:
+                    tokens[current_user] = val
+    return tokens
+
+
+def _get_pat(force_refresh=False):
     """Resolve a GitHub PAT without any agent input. Returns (token, source)."""
     global _PAT_CACHE
-    if _PAT_CACHE:
+    if _PAT_CACHE and not force_refresh:
         return _PAT_CACHE
+    _PAT_CACHE = None
     for var in ("ANDEMU_GITHUB_PAT", "PAT", "GITHUB_TOKEN"):
         val = os.environ.get(var)
         if val and val.strip():
@@ -145,10 +254,9 @@ def _get_pat():
     if os.path.isfile(hosts):
         try:
             with open(hosts, "r", encoding="utf-8") as fh:
-                text = fh.read()
-            tokens = dict(re.findall(
-                r"(?m)^\s{2,10}([\w.-]+):\s*\n\s+oauth_token:\s*(\S+)", text))
-            token = tokens.get(OWNER) or (next(iter(tokens.values()), None))
+                tokens = _parse_gh_hosts_tokens(fh.read())
+            token = tokens.get(OWNER) or tokens.get("_default") \
+                or (next(iter(tokens.values()), None))
             if token:
                 user = OWNER if OWNER in tokens else "active-gh-user"
                 _PAT_CACHE = (token, "hosts.yml:" + user)
@@ -158,8 +266,26 @@ def _get_pat():
     return None, None
 
 
+class _NoCrossHostAuthRedirect(urllib.request.HTTPRedirectHandler):
+    """Strip Authorization when redirecting to a different host (e.g. GH logs -> Azure SAS)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is None:
+            return None
+        old_host = urllib.parse.urlparse(req.full_url).netloc.lower()
+        new_host = urllib.parse.urlparse(newurl).netloc.lower()
+        if old_host != new_host:
+            new_req.headers.pop("Authorization", None)
+            new_req.unredirected_hdrs.pop("Authorization", None)
+        return new_req
+
+
+_GH_OPENER = urllib.request.build_opener(_NoCrossHostAuthRedirect())
+
+
 def _gh(method, path, body=None, accept="application/vnd.github+json",
-        timeout=GH_TIMEOUT, raw=False):
+        timeout=GH_TIMEOUT, raw=False, _retried=False):
     token, _src = _get_pat()
     if not token:
         raise RuntimeError(
@@ -175,12 +301,18 @@ def _gh(method, path, body=None, accept="application/vnd.github+json",
     if data:
         req.add_header("Content-Type", "application/json")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _GH_OPENER.open(req, timeout=timeout) as resp:
             payload = resp.read()
             status = resp.status
     except urllib.error.HTTPError as exc:
         payload = exc.read()
         status = exc.code
+    if status == 401 and not _retried:
+        old_token = token
+        new_token, _ = _get_pat(force_refresh=True)
+        if new_token and new_token != old_token:
+            return _gh(method, path, body=body, accept=accept,
+                       timeout=timeout, raw=raw, _retried=True)
     if raw:
         return status, payload
     try:
@@ -262,23 +394,22 @@ def _active_run():
 
 
 def _bg_poll():
-    """Background poller: scrape workflow logs until the tunnel URL appears."""
-    deadline = time.time() + BG_POLL_MAX_AGE
-    while time.time() < deadline and not STATE.get("api_url"):
-        try:
-            if _discover_url(force=True):
-                # URL confirmed: arm the auto-destroy countdown + watchdog.
-                if not STATE.get("auto_destroy_at"):
-                    destroy_ts = time.time() + AUTO_DESTROY_MINUTES * 60
-                    STATE["auto_destroy_at"] = time.strftime(
-                        "%Y-%m-%dT%H:%M:%SZ", time.gmtime(destroy_ts))
-                    _save_state()
-                return
-            if STATE.get("run_conclusion") and not STATE.get("api_url"):
-                return  # run finished without ever exposing a URL
-        except Exception:
-            pass
-        time.sleep(BG_POLL_INTERVAL)
+    """Background poller: discover and verify the tunnel URL as soon as it appears."""
+    global _BG_POLL_STARTED
+    try:
+        deadline = time.time() + BG_POLL_MAX_AGE
+        while time.time() < deadline and STATE.get("run_id") and not STATE.get("api_url"):
+            try:
+                if _discover_url(force=True):
+                    return
+                if STATE.get("run_conclusion") and not STATE.get("api_url"):
+                    return  # run finished without ever exposing a URL
+            except Exception:
+                pass
+            time.sleep(BG_POLL_INTERVAL)
+    finally:
+        with _THREAD_LOCK:
+            _BG_POLL_STARTED = False
 
 
 def _candidate_urls(log_text):
@@ -310,73 +441,176 @@ def _candidate_urls(log_text):
     return ranked
 
 
+def _annotation_urls(job_id):
+    """Extract trycloudflare URLs from live check-run annotations (tiny & instant)."""
+    code, annotations = _gh("GET", "/repos/%s/%s/check-runs/%s/annotations?per_page=30"
+                            % (OWNER, REPO, job_id))
+    if code != 200 or not isinstance(annotations, list):
+        return []
+    boost, others = [], []
+    for ann in annotations:
+        if not isinstance(ann, dict):
+            continue
+        title = str(ann.get("title") or "")
+        message = str(ann.get("message") or "")
+        is_banner = "API URL" in title or "API URL:" in message
+        for match in TUNNEL_RE.finditer(message):
+            url = match.group(0)
+            if is_banner:
+                if url not in boost:
+                    boost.append(url)
+            elif url not in others:
+                others.append(url)
+    boost.reverse()
+    others.reverse()
+    seen, ranked = set(), []
+    for url in boost + others:
+        if url not in seen:
+            seen.add(url)
+            ranked.append(url)
+    return ranked
+
+
 def _probe_api(url, timeout=8):
-    """True only if this URL answers GET /v1/status with ok:true JSON."""
+    """Return /v1/status JSON dict if this URL answers ok:true, else None."""
     try:
         req = urllib.request.Request(url.rstrip("/") + "/v1/status",
                                      method="GET")
         req.add_header("User-Agent", "andemu-mcp")
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             if resp.status != 200:
-                return False
+                return None
             body = json.loads(resp.read().decode("utf-8", "replace"))
-            return isinstance(body, dict) and body.get("ok") is True
+            return body if (isinstance(body, dict) and body.get("ok") is True) else None
     except Exception:
-        return False
+        return None
 
 
-def _discover_url(force=False):
-    """Regex-scan the workflow job logs for the Cloudflare tunnel URL.
+def _confirm_api_url(url, now):
+    with _STATE_LOCK:
+        STATE["api_url"] = url
+        STATE["api_url_pending"] = None
+        STATE["api_url_found_at"] = now
+        if not STATE.get("auto_destroy_at"):
+            destroy_ts = time.time() + AUTO_DESTROY_MINUTES * 60
+            STATE["auto_destroy_at"] = time.strftime(
+                "%Y-%m-%dT%H:%M:%SZ", time.gmtime(destroy_ts))
+        _save_state()
+    _ensure_watchdog()
+    return url
 
-    Multiple candidate URLs are ranked and each is probed live; the first
-    candidate answering /v1/status with ok:true is cached as the API URL.
+
+def _adopt_active_run():
+    """Attach to an active workflow_dispatch run if local state lost run_id."""
+    code, data = _gh("GET", "/repos/%s/%s/actions/workflows/%s/runs?per_page=10"
+                     % (OWNER, REPO, WORKFLOW))
+    if code != 200 or not isinstance(data, dict):
+        return None
+    for cand in data.get("workflow_runs", []):
+        if cand.get("event") == "workflow_dispatch" \
+                and cand.get("status") in ("queued", "in_progress"):
+            run_id = cand.get("id")
+            with _STATE_LOCK:
+                STATE.update({
+                    "run_id": run_id,
+                    "run_url": cand.get("html_url"),
+                    "run_conclusion": None,
+                    "api_url": None,
+                    "api_url_pending": None,
+                    "api_url_found_at": None,
+                    "auto_destroy_at": None,
+                    "dispatched_at": cand.get("created_at"),
+                    "last_poll": 0.0,
+                    "last_run_id": run_id,
+                })
+                _save_state()
+            return cand
+    return None
+
+
+def _discover_url(force=False, out_status=None, run=None):
+    """Discover the Cloudflare tunnel URL as quickly as possible.
+
+    Order of checks (cheapest/fastest first):
+    1. If a pending URL was already seen in annotations/logs, probe it directly
+       (no GitHub API call needed).
+    2. Check live check-run annotations (tiny JSON, available while job runs).
+    3. Fallback to downloading full workflow job logs.
     """
     now = time.time()
     if STATE.get("api_url"):
         return STATE["api_url"]
     if not STATE.get("run_id"):
         return None
+
+    # Fast path: re-probe already discovered pending URL without touching GitHub.
+    pending = STATE.get("api_url_pending")
+    if pending:
+        body = _probe_api(pending)
+        if body is not None:
+            if isinstance(out_status, dict):
+                out_status["body"] = body
+            return _confirm_api_url(pending, now)
+
     if not force and now - float(STATE.get("last_poll") or 0) < POLL_MIN_INTERVAL:
         return None
     STATE["last_poll"] = now
     _save_state()
 
-    code, run = _gh("GET", "/repos/%s/%s/actions/runs/%s"
-                    % (OWNER, REPO, STATE["run_id"]))
-    if code == 200 and isinstance(run, dict):
-        if run.get("status") == "completed":
-            STATE["run_conclusion"] = run.get("conclusion")
-            _save_state()
-            if not force:
-                return None
-        # completed runs keep their logs; fall through and scrape once on force
+    if run is None:
+        code, fetched = _gh("GET", "/repos/%s/%s/actions/runs/%s"
+                            % (OWNER, REPO, STATE["run_id"]))
+        if code == 200 and isinstance(fetched, dict):
+            run = fetched
+    if isinstance(run, dict) and run.get("status") == "completed":
+        STATE["run_conclusion"] = run.get("conclusion")
+        _save_state()
+        if not force:
+            return None
 
-    code, jobs = _gh("GET", "/repos/%s/%s/actions/runs/%s/jobs?per_page=5"
+    code, jobs = _gh("GET", "/repos/%s/%s/actions/runs/%s/jobs?per_page=10"
                      % (OWNER, REPO, STATE["run_id"]))
     if code != 200 or not isinstance(jobs, dict) or not jobs.get("jobs"):
         return None
-    job = jobs["jobs"][0]
+    job_list = jobs["jobs"]
+    job = next((j for j in job_list if "android" in str(j.get("name", "")).lower()),
+               job_list[0])
+    job_id = job["id"]
+
+    # 1) Live check-run annotations (instant & tiny; published by start-remote.sh).
+    ann_candidates = _annotation_urls(job_id)
+    for url in ann_candidates:
+        body = _probe_api(url)
+        if body is not None:
+            if isinstance(out_status, dict):
+                out_status["body"] = body
+            return _confirm_api_url(url, now)
+    if ann_candidates:
+        if STATE.get("api_url_pending") != ann_candidates[0]:
+            STATE["api_url_pending"] = ann_candidates[0]
+            _save_state()
+        # Annotation already has the live URL; skip downloading full logs.
+        return None
+
+    # 2) Fallback: full job logs (needed if annotation hasn't surfaced yet).
     code, logs = _gh("GET", "/repos/%s/%s/actions/jobs/%s/logs"
-                     % (OWNER, REPO, job["id"]),
+                     % (OWNER, REPO, job_id),
                      accept="text/plain", timeout=LOGS_TIMEOUT, raw=True)
     if code != 200:
         return None
     candidates = _candidate_urls(logs.decode("utf-8", "replace"))
     for url in candidates:
-        if _probe_api(url):
-            STATE["api_url"] = url
-            STATE["api_url_found_at"] = now
+        body = _probe_api(url)
+        if body is not None:
+            if isinstance(out_status, dict):
+                out_status["body"] = body
+            return _confirm_api_url(url, now)
+    if candidates:
+        if STATE.get("api_url_pending") != candidates[0]:
+            STATE["api_url_pending"] = candidates[0]
             _save_state()
-            return STATE["api_url"]
-    # No candidate answers yet (Cloudflare DNS can lag ~12 min). If the log
-    # shows exactly one distinct URL, remember it optimistically so get_status
-    # can report 'starting (unreachable)' instead of 'URL not in logs yet';
-    # it is only cached as usable after a later successful probe.
-    if candidates and len(set(candidates)) == 1:
-        STATE["api_url_pending"] = candidates[0]
-        _save_state()
-    elif "api_url_pending" in STATE:
-        STATE.pop("api_url_pending", None)
+    elif STATE.get("api_url_pending"):
+        STATE["api_url_pending"] = None
         _save_state()
     return None
 
@@ -501,11 +735,7 @@ def _do_auto_destroy(reason):
         except Exception as exc:
             cancel = {"error": str(exc)}
     _schedule_cooldown(reason)
-    STATE.update({"run_id": None, "api_url": None, "run_url": None,
-                  "run_conclusion": None, "api_url_found_at": None,
-                  "auto_destroy_at": None, "dispatched_at": None,
-                  "last_poll": 0.0})
-    _save_state()
+    _clear_session_state()
     return {
         "ok": True,
         "auto_destroyed": True,
@@ -573,28 +803,38 @@ def do_start(args):
     if code not in (200, 204):
         raise RuntimeError("Workflow dispatch failed (HTTP %s): %s"
                            % (code, _dumps_trunc(resp, 400)))
-    dispatched_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    time.sleep(3)
+    dispatched_ts = time.time()
+    dispatched_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(dispatched_ts))
     run_id, run_url, status = None, None, "queued"
-    code, data = _gh("GET", "/repos/%s/%s/actions/workflows/%s/runs?per_page=5"
-                     % (OWNER, REPO, WORKFLOW))
-    if code == 200:
+    for _attempt in range(4):
+        time.sleep(2)
+        code, data = _gh("GET", "/repos/%s/%s/actions/workflows/%s/runs?per_page=10"
+                         % (OWNER, REPO, WORKFLOW))
+        if code != 200:
+            continue
         for cand in data.get("workflow_runs", []):
-            if cand.get("event") == "workflow_dispatch" \
-                    and cand.get("status") in ("queued", "in_progress"):
-                run_id, run_url, status = (cand.get("id"), cand.get("html_url"),
-                                           cand.get("status"))
-                break
+            if cand.get("event") != "workflow_dispatch" \
+                    or cand.get("status") not in ("queued", "in_progress"):
+                continue
+            created = _parse_iso(cand.get("created_at"))
+            if created is not None and created < dispatched_ts - 15:
+                continue
+            run_id, run_url, status = (cand.get("id"), cand.get("html_url"),
+                                       cand.get("status"))
+            break
+        if run_id is not None:
+            break
     if run_id is None:
         raise RuntimeError("Dispatch accepted but no active run was found "
                            "yet; try get_status in a minute.")
     STATE.update({"run_id": run_id, "run_url": run_url, "status": status,
                   "run_conclusion": None, "api_url": None,
+                  "api_url_pending": None,
                   "api_url_found_at": None, "auto_destroy_at": None,
                   "dispatched_at": dispatched_at,
                   "last_poll": 0.0, "last_run_id": run_id})
     _save_state()
-    threading.Thread(target=_bg_poll, daemon=True).start()
+    _ensure_bg_poll()
     code, me = _gh("GET", "/user")
     actor = me.get("login") if code == 200 else None
     return {
@@ -632,21 +872,22 @@ def do_stop(args):
             graceful = {"error": str(exc)}
     code, resp = _gh("POST", "/repos/%s/%s/actions/runs/%s/cancel"
                      % (OWNER, REPO, STATE["run_id"]))
+    graceful_ok = bool(isinstance(graceful, dict)
+                       and graceful.get("http") in (200, 202))
+    cancel_ok = code in (200, 202)
     result = {
-        "ok": code in (202, 200),
+        "ok": cancel_ok or graceful_ok,
         "cancelled_http": code,
         "run_id": STATE["run_id"],
         "graceful_shutdown": graceful,
-        "detail": "Workflow cancel accepted; emulator, tunnel and job stop "
-                  "shortly." if code in (202, 200)
-                  else _dumps_trunc(resp, 300),
+        "detail": ("Workflow cancel accepted; emulator, tunnel and job stop "
+                   "shortly." if cancel_ok
+                   else ("Graceful shutdown accepted; run may already be "
+                         "stopping (cancel HTTP %s)." % code if graceful_ok
+                         else _dumps_trunc(resp, 300))),
     }
     _schedule_cooldown("manual stop_emulator")
-    STATE.update({"run_id": None, "api_url": None, "run_url": None,
-                  "run_conclusion": None, "api_url_found_at": None,
-                  "auto_destroy_at": None, "dispatched_at": None,
-                  "last_poll": 0.0})
-    _save_state()
+    _clear_session_state()
     result["cooldown_until"] = STATE.get("cooldown_until")
     if STATE.get("cooldown_until"):
         result["cooldown_remaining_seconds"] = _remaining_seconds(
@@ -682,14 +923,24 @@ def do_get_status(args):
             return dict(_do_auto_destroy("lazy watchdog"),
                         **{"source": "lazy_watchdog"})
     if not STATE.get("run_id"):
-        result = {"ok": True, "connected": False, "state": "disconnected",
-                  "detail": "No emulator started by this MCP. Call "
-                            "start_emulator first.",
-                  "last_run_id": STATE.get("last_run_id")}
-        result.update(_timer_info())
-        return result
+        now = time.time()
+        adopted = None
+        if force or now - float(STATE.get("last_poll") or 0) >= POLL_MIN_INTERVAL:
+            with _STATE_LOCK:
+                STATE["last_poll"] = now
+                _save_state()
+            try:
+                adopted = _adopt_active_run()
+            except Exception:
+                adopted = None
+        if not adopted:
+            result = {"ok": True, "connected": False, "state": "disconnected",
+                      "detail": "No active emulator workflow found. Call "
+                                "start_emulator first.",
+                      "last_run_id": STATE.get("last_run_id")}
+            result.update(_timer_info())
+            return result
     run = _active_run() or {}
-    url = _discover_url(force=force)
     run_status = run.get("status", "unknown")
     conclusion = run.get("conclusion") or STATE.get("run_conclusion")
     elapsed_min = None
@@ -701,17 +952,37 @@ def do_get_status(args):
         except Exception:
             pass
 
+    if run_status == "completed":
+        result = {"ok": True, "connected": False, "state": "disconnected",
+                  "run_id": STATE["run_id"], "conclusion": conclusion,
+                  "elapsed_minutes": elapsed_min,
+                  "detail": "Workflow run finished (conclusion: %s). "
+                            "Start a new one." % (conclusion or "unknown")}
+        _clear_session_state()
+        result.update(_timer_info())
+        return result
+
+    discovered_status = {}
+    if not STATE.get("api_url"):
+        _discover_url(force=force, out_status=discovered_status, run=run)
+        if not STATE.get("api_url") and run_status in ("queued", "in_progress"):
+            _ensure_bg_poll()
+
     if STATE.get("api_url"):
+        stale_err = None
         try:
-            code, body = _api("GET", "/v1/status", timeout=15)
+            if "body" in discovered_status:
+                code, body = 200, discovered_status["body"]
+            else:
+                code, body = _api("GET", "/v1/status", timeout=15)
             if code == 200 and isinstance(body, dict) and body.get("ok"):
-                STATE["api_url"] = STATE["api_url"]  # confirmed usable
                 if not STATE.get("auto_destroy_at"):
-                    destroy_ts = time.time() + AUTO_DESTROY_MINUTES * 60
-                    STATE["auto_destroy_at"] = time.strftime(
-                        "%Y-%m-%dT%H:%M:%SZ", time.gmtime(destroy_ts))
-                    _save_state()
-                    threading.Thread(target=_watchdog, daemon=True).start()
+                    with _STATE_LOCK:
+                        destroy_ts = time.time() + AUTO_DESTROY_MINUTES * 60
+                        STATE["auto_destroy_at"] = time.strftime(
+                            "%Y-%m-%dT%H:%M:%SZ", time.gmtime(destroy_ts))
+                        _save_state()
+                _ensure_watchdog()
                 result = {"ok": True, "connected": True, "state": "connected",
                           "api_url": STATE["api_url"], "run_id": STATE["run_id"],
                           "run_status": run_status,
@@ -722,41 +993,65 @@ def do_get_status(args):
                                       "uptime_seconds")}}
                 result.update(_timer_info())
                 return result
-            result = {"ok": True, "connected": False, "state": "unreachable",
-                      "api_url": STATE["api_url"], "run_status": run_status,
-                      "elapsed_minutes": elapsed_min,
-                      "detail": "Tunnel URL known but API probe returned "
-                                "HTTP %s." % code}
-            result.update(_timer_info())
-            return result
+            stale_err = "HTTP %s" % code
         except Exception as exc:
-            result = {"ok": True, "connected": False, "state": "starting",
-                      "api_url": STATE.get("api_url_pending")
-                                 or STATE.get("api_url"),
-                      "run_status": run_status,
-                      "elapsed_minutes": elapsed_min,
-                      "detail": "API not reachable yet (%s). Cloudflare DNS "
-                                "can take ~12 min; the workflow self-checks "
-                                "then." % exc}
-            result.update(_timer_info())
-            return result
-    if run_status in ("queued", "in_progress"):
-        result = {"ok": True, "connected": False, "state": "starting",
-                  "run_id": STATE["run_id"], "run_url": STATE.get("run_url"),
-                  "run_status": run_status, "elapsed_minutes": elapsed_min,
-                  "detail": "Workflow is running but the tunnel URL has not "
-                            "appeared in the logs yet. Keep polling."}
+            stale_err = str(exc)
+
+        # Cached tunnel failed while the run is still alive: clear and try rediscovery.
+        old_url = STATE.get("api_url")
+        if run_status in ("queued", "in_progress"):
+            with _STATE_LOCK:
+                STATE["api_url"] = None
+                STATE["api_url_pending"] = None
+                STATE["api_url_found_at"] = None
+                _save_state()
+            rediscovered = {}
+            new_url = _discover_url(force=True, out_status=rediscovered, run=run)
+            if new_url and "body" in rediscovered:
+                body = rediscovered["body"]
+                result = {"ok": True, "connected": True, "state": "connected",
+                          "api_url": new_url, "run_id": STATE["run_id"],
+                          "run_status": run_status,
+                          "elapsed_minutes": elapsed_min,
+                          "rediscovered_from": old_url,
+                          "device": {k: body.get(k) for k in
+                                     ("device", "boot_completed",
+                                      "boot_status", "api_version",
+                                      "uptime_seconds")}}
+                result.update(_timer_info())
+                return result
+            _ensure_bg_poll()
+
+        result = {"ok": True, "connected": False, "state": "unreachable",
+                  "api_url": old_url,
+                  "api_url_pending": STATE.get("api_url_pending"),
+                  "run_status": run_status,
+                  "elapsed_minutes": elapsed_min,
+                  "detail": "Tunnel URL (%s) probe failed (%s)."
+                            % (old_url, stale_err)}
         result.update(_timer_info())
         return result
-    if run_status == "completed":
-        result = {"ok": True, "connected": False, "state": "disconnected",
-                  "run_id": STATE["run_id"], "conclusion": conclusion,
-                  "detail": "Workflow run finished (conclusion: %s) without a "
-                            "usable tunnel. Start a new one."
-                            % (conclusion or "unknown")}
+
+    pending = STATE.get("api_url_pending")
+    if run_status in ("queued", "in_progress"):
+        if pending:
+            detail = ("Tunnel URL found in workflow (%s) but /v1/status is not "
+                      "reachable yet (waiting for Cloudflare DNS/tunnel "
+                      "propagation). Next get_status probes it directly."
+                      % pending)
+        else:
+            detail = ("Workflow is running but the tunnel URL has not "
+                      "appeared in annotations or logs yet. Keep polling.")
+        result = {"ok": True, "connected": False, "state": "starting",
+                  "api_url": None,
+                  "api_url_pending": pending,
+                  "run_id": STATE["run_id"], "run_url": STATE.get("run_url"),
+                  "run_status": run_status, "elapsed_minutes": elapsed_min,
+                  "detail": detail}
         result.update(_timer_info())
         return result
     result = {"ok": True, "connected": False, "state": "unknown",
+              "api_url_pending": pending,
               "run_status": run_status}
     result.update(_timer_info())
     return result
@@ -895,11 +1190,37 @@ def do_upload(args):
     if size > 200 * 1024 * 1024:
         raise RuntimeError("APK exceeds the API's 200 MB upload limit.")
     filename = args.get("filename") or os.path.basename(path)
-    qs = "?filename=" + urllib.parse.quote(filename)
-    with open(path, "rb") as fh:
-        code, resp = _api("POST", "/v1/upload" + qs, timeout=600, raw_body=fh.read(),
-                          extra_headers={"Content-Type": "application/octet-stream"})
-    return {"http": code, "response": resp}
+    base = _require_api().rstrip("/")
+    parsed = urllib.parse.urlparse(base)
+    conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" \
+        else http.client.HTTPConnection
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    req_path = (parsed.path.rstrip("/") + "/v1/upload?filename="
+                + urllib.parse.quote(filename))
+    conn = conn_cls(parsed.hostname, port, timeout=600)
+    try:
+        conn.putrequest("POST", req_path)
+        conn.putheader("User-Agent", "andemu-mcp")
+        conn.putheader("Content-Type", "application/octet-stream")
+        conn.putheader("Content-Length", str(size))
+        conn.endheaders()
+        with open(path, "rb") as fh:
+            while True:
+                chunk = fh.read(1024 * 1024)
+                if not chunk:
+                    break
+                conn.send(chunk)
+        resp = conn.getresponse()
+        raw = resp.read()
+        code = resp.status
+    finally:
+        conn.close()
+    text = raw.decode("utf-8", "replace")
+    try:
+        body = json.loads(text) if text.strip() else {}
+    except Exception:
+        body = {"raw": text}
+    return {"http": code, "response": body}
 
 
 def do_install(args):
@@ -957,11 +1278,7 @@ def do_shutdown(args):
     code, resp = _api("POST", "/v1/shutdown", body=body, timeout=30)
     if code in (200, 202):
         _schedule_cooldown("graceful shutdown_emulator tool")
-        STATE.update({"run_id": None, "api_url": None, "run_url": None,
-                      "run_conclusion": None, "api_url_found_at": None,
-                      "auto_destroy_at": None, "dispatched_at": None,
-                      "last_poll": 0.0})
-        _save_state()
+        _clear_session_state()
     return {"http": code, "response": resp,
             "note": "Graceful self-destruct requested; workflow ends on its "
                     "own. Use stop_emulator to cancel the run immediately.",
@@ -1229,7 +1546,7 @@ def handle_message(msg):
 
 def main():
     _load_state()
-    threading.Thread(target=_watchdog, daemon=True).start()
+    _ensure_watchdog()
     stdin = sys.stdin
     stdout = sys.stdout
     while True:
