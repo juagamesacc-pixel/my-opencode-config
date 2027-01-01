@@ -441,6 +441,40 @@ def _candidate_urls(log_text):
     return ranked
 
 
+def _status_urls(run):
+    """Extract live tunnel URL published as a commit status for this run.
+
+    GitHub Actions withholds job logs (404 BlobNotFound) and ::notice::
+    annotations ([]) until the step/job finishes, so commit statuses are the
+    fastest live channel while start-remote.sh is running.
+    """
+    if not isinstance(run, dict):
+        return []
+    sha = run.get("head_sha")
+    run_id = str(run.get("id") or STATE.get("run_id") or "")
+    if not sha or not run_id:
+        return []
+    code, statuses = _gh("GET", "/repos/%s/%s/commits/%s/statuses?per_page=100"
+                         % (OWNER, REPO, sha))
+    if code != 200 or not isinstance(statuses, list):
+        return []
+    expected_ctx = "andemu-url/" + run_id
+    found = []
+    for st in statuses:
+        if not isinstance(st, dict):
+            continue
+        if st.get("context") != expected_ctx:
+            continue
+        for field in (st.get("target_url"), st.get("description")):
+            if not field:
+                continue
+            for match in TUNNEL_RE.finditer(str(field)):
+                url = match.group(0)
+                if url not in found:
+                    found.append(url)
+    return found
+
+
 def _annotation_urls(job_id):
     """Extract trycloudflare URLs from live check-run annotations (tiny & instant)."""
     code, annotations = _gh("GET", "/repos/%s/%s/check-runs/%s/annotations?per_page=30"
@@ -567,6 +601,21 @@ def _discover_url(force=False, out_status=None, run=None):
         _save_state()
         if not force:
             return None
+
+    # 0) Live commit status (instant, readable while step is in_progress).
+    status_candidates = _status_urls(run)
+    for url in status_candidates:
+        body = _probe_api(url)
+        if body is not None:
+            if isinstance(out_status, dict):
+                out_status["body"] = body
+            return _confirm_api_url(url, now)
+    if status_candidates:
+        with _STATE_LOCK:
+            if STATE.get("api_url_pending") != status_candidates[0]:
+                STATE["api_url_pending"] = status_candidates[0]
+                _save_state()
+        return None
 
     code, jobs = _gh("GET", "/repos/%s/%s/actions/runs/%s/jobs?per_page=10"
                      % (OWNER, REPO, STATE["run_id"]))
