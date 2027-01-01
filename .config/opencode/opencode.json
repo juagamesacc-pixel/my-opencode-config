@@ -59,6 +59,14 @@
       ],
       "enabled": true
     },
+    "andemu": {
+      "type": "local",
+      "command": [
+        "python3",
+        "/content/oc/config/.config/opencode/tools/andemu_mcp.py"
+      ],
+      "enabled": true
+    },
     "spannercg": {
       "type": "local",
       "command": [
