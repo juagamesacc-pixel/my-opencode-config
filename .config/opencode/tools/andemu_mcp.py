@@ -243,8 +243,56 @@ def _bg_poll():
         time.sleep(BG_POLL_INTERVAL)
 
 
+def _candidate_urls(log_text):
+    """All trycloudflare URLs in the log, best-first.
+
+    The log can contain 2-3 URLs of the same pattern (the start-remote.sh
+    banner echo, the job-summary echo, or an older tunnel from a retry).
+    Ranking: URLs on an 'API URL:' banner line (last one first), then all
+    other matches from newest to oldest (logs are chronological, so the
+    currently-running tunnel appears latest). Callers must still validate.
+    """
+    boost, others = [], []
+    for line in log_text.splitlines():
+        is_banner = "API URL:" in line
+        for match in TUNNEL_RE.finditer(line):
+            url = match.group(0)
+            if is_banner:
+                if url not in boost:
+                    boost.append(url)
+            elif url not in others:
+                others.append(url)
+    boost.reverse()    # last banner line = the freshest published URL
+    others.reverse()   # newest matches first
+    seen, ranked = set(), []
+    for url in boost + others:
+        if url not in seen:
+            seen.add(url)
+            ranked.append(url)
+    return ranked
+
+
+def _probe_api(url, timeout=8):
+    """True only if this URL answers GET /v1/status with ok:true JSON."""
+    try:
+        req = urllib.request.Request(url.rstrip("/") + "/v1/status",
+                                     method="GET")
+        req.add_header("User-Agent", "andemu-mcp")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if resp.status != 200:
+                return False
+            body = json.loads(resp.read().decode("utf-8", "replace"))
+            return isinstance(body, dict) and body.get("ok") is True
+    except Exception:
+        return False
+
+
 def _discover_url(force=False):
-    """Regex-scan the workflow job logs for the Cloudflare tunnel URL."""
+    """Regex-scan the workflow job logs for the Cloudflare tunnel URL.
+
+    Multiple candidate URLs are ranked and each is probed live; the first
+    candidate answering /v1/status with ok:true is cached as the API URL.
+    """
     now = time.time()
     if STATE.get("api_url"):
         return STATE["api_url"]
@@ -275,12 +323,23 @@ def _discover_url(force=False):
                      accept="text/plain", timeout=LOGS_TIMEOUT, raw=True)
     if code != 200:
         return None
-    match = TUNNEL_RE.search(logs.decode("utf-8", "replace"))
-    if match:
-        STATE["api_url"] = match.group(0)
-        STATE["api_url_found_at"] = now
+    candidates = _candidate_urls(logs.decode("utf-8", "replace"))
+    for url in candidates:
+        if _probe_api(url):
+            STATE["api_url"] = url
+            STATE["api_url_found_at"] = now
+            _save_state()
+            return STATE["api_url"]
+    # No candidate answers yet (Cloudflare DNS can lag ~12 min). If the log
+    # shows exactly one distinct URL, remember it optimistically so get_status
+    # can report 'starting (unreachable)' instead of 'URL not in logs yet';
+    # it is only cached as usable after a later successful probe.
+    if candidates and len(set(candidates)) == 1:
+        STATE["api_url_pending"] = candidates[0]
         _save_state()
-        return STATE["api_url"]
+    elif "api_url_pending" in STATE:
+        STATE.pop("api_url_pending", None)
+        _save_state()
     return None
 
 
@@ -419,7 +478,9 @@ def do_get_status(args):
                               % code}
         except Exception as exc:
             return {"ok": True, "connected": False, "state": "starting",
-                    "api_url": STATE["api_url"], "run_status": run_status,
+                    "api_url": STATE.get("api_url_pending")
+                               or STATE.get("api_url"),
+                    "run_status": run_status,
                     "elapsed_minutes": elapsed_min,
                     "detail": "API not reachable yet (%s). Cloudflare DNS can "
                               "take ~12 min; the workflow self-checks then." % exc}
