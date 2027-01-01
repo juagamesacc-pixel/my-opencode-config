@@ -817,6 +817,12 @@ def _watchdog():
         time.sleep(5)
 
 
+WAKEUP_HINT = (
+    "Waking up the emulator takes almost 2 minutes 45 seconds — "
+    "run `sleep 180` before checking get_status again."
+)
+
+
 def do_start(args):
     # Cooldown gate: refuse to dispatch during the post-destroy cooldown.
     _expire_cooldown()
@@ -837,7 +843,7 @@ def do_start(args):
         _save_state()
     run = _active_run()
     if run and run.get("status") in ("queued", "in_progress"):
-        return {
+        res = {
             "ok": True,
             "already_running": True,
             "run_id": STATE["run_id"],
@@ -845,8 +851,11 @@ def do_start(args):
             "status": run.get("status"),
             "auto_destroy_at": STATE.get("auto_destroy_at"),
             "message": "Emulator workflow is already running; call get_status "
-                       "until connected.",
+                       "until connected. " + WAKEUP_HINT,
         }
+        if not STATE.get("api_url"):
+            res["wakeup_hint"] = WAKEUP_HINT
+        return res
     code, resp = _gh("POST", "/repos/%s/%s/actions/workflows/%s/dispatches"
                      % (OWNER, REPO, WORKFLOW), body={"ref": BRANCH})
     if code not in (200, 204):
@@ -897,10 +906,11 @@ def do_start(args):
             "confirmed (graceful shutdown + workflow cancel), followed by a "
             "%d-minute cooldown before start_emulator is accepted again."
             % (AUTO_DESTROY_MINUTES, COOLDOWN_MINUTES)),
-        "message": "Workflow dispatched. Boot + tunnel take ~5-10 min; a "
-                   "background poller is regex-scraping the logs for the "
-                   "tunnel URL. Poll get_status until connected=true; the "
-                   "%d-minute auto-destroy countdown starts once connected."
+        "wakeup_hint": WAKEUP_HINT,
+        "message": "Workflow dispatched. " + WAKEUP_HINT + " A background "
+                   "poller watches for the tunnel URL; poll get_status until "
+                   "connected=true; the %d-minute auto-destroy countdown "
+                   "starts once connected."
                    % AUTO_DESTROY_MINUTES,
     }
 
@@ -1086,16 +1096,18 @@ def do_get_status(args):
         if pending:
             detail = ("Tunnel URL found in workflow (%s) but /v1/status is not "
                       "reachable yet (waiting for Cloudflare DNS/tunnel "
-                      "propagation). Next get_status probes it directly."
-                      % pending)
+                      "propagation). Next get_status probes it directly. "
+                      "%s" % (pending, WAKEUP_HINT))
         else:
             detail = ("Workflow is running but the tunnel URL has not "
-                      "appeared in annotations or logs yet. Keep polling.")
+                      "appeared in commit status, annotations, or logs yet. "
+                      "%s" % WAKEUP_HINT)
         result = {"ok": True, "connected": False, "state": "starting",
                   "api_url": None,
                   "api_url_pending": pending,
                   "run_id": STATE["run_id"], "run_url": STATE.get("run_url"),
                   "run_status": run_status, "elapsed_minutes": elapsed_min,
+                  "wakeup_hint": WAKEUP_HINT,
                   "detail": detail}
         result.update(_timer_info())
         return result
