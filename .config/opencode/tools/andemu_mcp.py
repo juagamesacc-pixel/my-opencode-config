@@ -821,6 +821,12 @@ WAKEUP_HINT = (
     "45 seconds — run `sleep 180` before checking get_status again."
 )
 
+STOP_HINT = (
+    "Whenever you see the Andemu countdown remaining and won't or can't use "
+    "the emulator during that time, stop/terminate it right away with "
+    "stop_emulator."
+)
+
 
 def do_start(args):
     # Cooldown gate: refuse to start during the post-destroy cooldown.
@@ -848,8 +854,10 @@ def do_start(args):
             "session_id": STATE["run_id"],
             "status": "starting" if not STATE.get("api_url") else "running",
             "auto_destroy_at": STATE.get("auto_destroy_at"),
+            "stop_hint": STOP_HINT,
             "message": "Emulator is already starting or running; call "
-                       "get_status until connected. " + WAKEUP_HINT,
+                       "get_status until connected. " + WAKEUP_HINT + " "
+                       + STOP_HINT,
         }
         if not STATE.get("api_url"):
             res["wakeup_hint"] = WAKEUP_HINT
@@ -901,9 +909,10 @@ def do_start(args):
             "accepted again."
             % (AUTO_DESTROY_MINUTES, COOLDOWN_MINUTES)),
         "wakeup_hint": WAKEUP_HINT,
-        "message": "Emulator start requested. " + WAKEUP_HINT + " Poll "
-                   "get_status until connected=true; the %d-minute "
-                   "auto-destroy countdown starts once connected."
+        "stop_hint": STOP_HINT,
+        "message": "Emulator start requested. " + WAKEUP_HINT + " "
+                   + STOP_HINT + " Poll get_status until connected=true; "
+                   "the %d-minute auto-destroy countdown starts once connected."
                    % AUTO_DESTROY_MINUTES,
     }
 
@@ -1038,6 +1047,7 @@ def do_get_status(args):
                           "api_url": STATE["api_url"], "run_id": STATE["run_id"],
                           "run_status": run_status,
                           "elapsed_minutes": elapsed_min,
+                          "stop_hint": STOP_HINT,
                           "device": {k: body.get(k) for k in
                                      ("device", "boot_completed",
                                       "boot_status", "api_version",
@@ -1065,6 +1075,7 @@ def do_get_status(args):
                           "run_status": run_status,
                           "elapsed_minutes": elapsed_min,
                           "rediscovered_from": old_url,
+                          "stop_hint": STOP_HINT,
                           "device": {k: body.get(k) for k in
                                      ("device", "boot_completed",
                                       "boot_status", "api_version",
@@ -1078,8 +1089,9 @@ def do_get_status(args):
                   "api_url_pending": STATE.get("api_url_pending"),
                   "run_status": run_status,
                   "elapsed_minutes": elapsed_min,
-                  "detail": "Tunnel URL (%s) probe failed (%s)."
-                            % (old_url, stale_err)}
+                  "stop_hint": STOP_HINT,
+                  "detail": "Tunnel URL (%s) probe failed (%s). %s"
+                            % (old_url, stale_err, STOP_HINT)}
         result.update(_timer_info())
         return result
 
@@ -1099,7 +1111,8 @@ def do_get_status(args):
                   "session_id": STATE["run_id"],
                   "elapsed_minutes": elapsed_min,
                   "wakeup_hint": WAKEUP_HINT,
-                  "detail": detail}
+                  "stop_hint": STOP_HINT,
+                  "detail": detail + " " + STOP_HINT}
         result.update(_timer_info())
         return result
     result = {"ok": True, "connected": False, "state": "unknown",
@@ -1401,8 +1414,9 @@ TOOLS = [
           "seconds early). Waking up takes almost 2 minutes 45 seconds. "
           "Returns the session id. The session auto-destroys %d minutes after "
           "connect (then %d-minute cooldown before restart): use get_status "
-          "and watch the countdown — finish work or call stop_emulator before "
-          "it expires."
+          "and watch the countdown — whenever you see countdown remaining "
+          "and won't or can't use it in that time, stop/terminate it right "
+          "away with stop_emulator."
           % (AUTO_DESTROY_MINUTES, COOLDOWN_MINUTES), {}),
     _tool("stop_emulator",
           "Stop the remote Android emulator (graceful /v1/shutdown, then "
@@ -1416,8 +1430,9 @@ TOOLS = [
           "starting (booting, not online yet), unreachable (endpoint known, "
           "API not answering), disconnected. Always includes the auto-destroy "
           "countdown (remaining time until the emulator is destroyed) and the "
-          "post-destroy cooldown timer. The countdown starts when connected: "
-          "plan work to finish before it hits zero.",
+          "post-destroy cooldown timer. Whenever you see countdown remaining "
+          "and won't or can't use it in that time, stop/terminate it right "
+          "away with stop_emulator.",
           {"force": _b("Force an immediate status refresh instead of the "
                        "throttled check.")}),
     _tool("device_status",
